@@ -42,6 +42,7 @@ class OptimizationEngine:
         n_trials=20,
         random_state=42
     ):
+
         self.df = dataframe.copy()
         self.target_column = target_column
         self.task_type = task_type.lower()
@@ -75,12 +76,14 @@ class OptimizationEngine:
             )
 
         if self.task_type == "regression":
+
             if not pd.api.types.is_numeric_dtype(self.y):
                 raise ValueError(
                     "Regression target must be numerical."
                 )
 
         if self.task_type == "classification":
+
             if self.y.value_counts().min() < 2:
                 raise ValueError(
                     "Each classification class must contain "
@@ -101,6 +104,10 @@ class OptimizationEngine:
 
         self.preprocessor = self._create_preprocessor()
 
+    # ==========================================
+    # 1. DATA PREPROCESSING
+    # ==========================================
+
     def _create_preprocessor(self):
 
         numeric_features = self.X.select_dtypes(
@@ -114,6 +121,7 @@ class OptimizationEngine:
         transformers = []
 
         if numeric_features:
+
             numeric_pipeline = Pipeline([
                 ("imputer", SimpleImputer(strategy="median")),
                 ("scaler", StandardScaler())
@@ -124,14 +132,18 @@ class OptimizationEngine:
             )
 
         if categorical_features:
+
             categorical_pipeline = Pipeline([
                 ("imputer", SimpleImputer(strategy="most_frequent")),
                 ("encoder", OneHotEncoder(handle_unknown="ignore"))
             ])
 
             transformers.append(
-                ("categorical", categorical_pipeline,
-                 categorical_features)
+                (
+                    "categorical",
+                    categorical_pipeline,
+                    categorical_features
+                )
             )
 
         if not transformers:
@@ -139,10 +151,16 @@ class OptimizationEngine:
 
         return ColumnTransformer(transformers)
 
+    # ==========================================
+    # 2. CROSS-VALIDATION
+    # ==========================================
+
     def _get_cv(self):
 
         if self.task_type == "classification":
+
             smallest_class = self.y_train.value_counts().min()
+
             cv_splits = min(5, int(smallest_class))
 
             if cv_splits < 2:
@@ -169,6 +187,10 @@ class OptimizationEngine:
             random_state=self.random_state
         )
 
+    # ==========================================
+    # 3. MODEL BUILDING
+    # ==========================================
+
     def _build_model(self, model_name, trial=None):
 
         if self.task_type == "classification":
@@ -176,12 +198,15 @@ class OptimizationEngine:
             if model_name == "Logistic Regression":
 
                 if trial is None:
+
                     model = LogisticRegression(
                         max_iter=2000,
                         class_weight="balanced",
                         random_state=self.random_state
                     )
+
                 else:
+
                     model = LogisticRegression(
                         C=trial.suggest_float(
                             "C", 0.001, 100, log=True
@@ -194,12 +219,15 @@ class OptimizationEngine:
             elif model_name == "Random Forest":
 
                 if trial is None:
+
                     model = RandomForestClassifier(
                         n_estimators=100,
                         random_state=self.random_state,
                         class_weight="balanced"
                     )
+
                 else:
+
                     model = RandomForestClassifier(
                         n_estimators=trial.suggest_int(
                             "n_estimators", 50, 300
@@ -218,6 +246,7 @@ class OptimizationEngine:
                     )
 
             else:
+
                 raise ValueError(
                     "Supported classification models: "
                     "Logistic Regression, Random Forest."
@@ -228,8 +257,11 @@ class OptimizationEngine:
             if model_name == "Ridge Regression":
 
                 if trial is None:
+
                     model = Ridge()
+
                 else:
+
                     model = Ridge(
                         alpha=trial.suggest_float(
                             "alpha", 0.001, 100, log=True
@@ -239,11 +271,14 @@ class OptimizationEngine:
             elif model_name == "Random Forest":
 
                 if trial is None:
+
                     model = RandomForestRegressor(
                         n_estimators=100,
                         random_state=self.random_state
                     )
+
                 else:
+
                     model = RandomForestRegressor(
                         n_estimators=trial.suggest_int(
                             "n_estimators", 50, 300
@@ -261,6 +296,7 @@ class OptimizationEngine:
                     )
 
             else:
+
                 raise ValueError(
                     "Supported regression models: "
                     "Ridge Regression, Random Forest."
@@ -271,6 +307,10 @@ class OptimizationEngine:
             ("model", model)
         ])
 
+    # ==========================================
+    # 4. SCORING
+    # ==========================================
+
     def _get_scoring(self):
 
         if self.task_type == "classification":
@@ -278,9 +318,16 @@ class OptimizationEngine:
 
         return "neg_root_mean_squared_error"
 
+    # ==========================================
+    # 5. MODEL EVALUATION
+    # ==========================================
+
     def _evaluate_model(self, model):
 
-        model.fit(self.X_train, self.y_train)
+        model.fit(
+            self.X_train,
+            self.y_train
+        )
 
         predictions = model.predict(self.X_test)
 
@@ -288,8 +335,12 @@ class OptimizationEngine:
 
             return {
                 "Accuracy": round(
-                    accuracy_score(self.y_test, predictions), 4
+                    accuracy_score(
+                        self.y_test,
+                        predictions
+                    ), 4
                 ),
+
                 "Precision": round(
                     precision_score(
                         self.y_test,
@@ -298,6 +349,7 @@ class OptimizationEngine:
                         zero_division=0
                     ), 4
                 ),
+
                 "Recall": round(
                     recall_score(
                         self.y_test,
@@ -306,6 +358,7 @@ class OptimizationEngine:
                         zero_division=0
                     ), 4
                 ),
+
                 "F1 Score": round(
                     f1_score(
                         self.y_test,
@@ -317,25 +370,46 @@ class OptimizationEngine:
             }
 
         rmse = np.sqrt(
-            mean_squared_error(self.y_test, predictions)
+            mean_squared_error(
+                self.y_test,
+                predictions
+            )
         )
 
         return {
             "MAE": round(
-                mean_absolute_error(self.y_test, predictions), 4
+                mean_absolute_error(
+                    self.y_test,
+                    predictions
+                ), 4
             ),
-            "RMSE": round(rmse, 4),
+
+            "RMSE": round(float(rmse), 4),
+
             "R2 Score": round(
-                r2_score(self.y_test, predictions), 4
+                r2_score(
+                    self.y_test,
+                    predictions
+                ), 4
             )
         }
+
+    # ==========================================
+    # 6. OPTIMIZATION AND MODEL SELECTION
+    # ==========================================
 
     def optimize_model(self, model_name):
 
         cv = self._get_cv()
         scoring = self._get_scoring()
 
-        baseline_model = self._build_model(model_name)
+        # --------------------------------------
+        # BASELINE MODEL
+        # --------------------------------------
+
+        baseline_model = self._build_model(
+            model_name
+        )
 
         baseline_scores = cross_val_score(
             baseline_model,
@@ -344,6 +418,14 @@ class OptimizationEngine:
             cv=cv,
             scoring=scoring
         )
+
+        baseline_cv_score = float(
+            np.mean(baseline_scores)
+        )
+
+        # --------------------------------------
+        # OPTUNA OBJECTIVE FUNCTION
+        # --------------------------------------
 
         def objective(trial):
 
@@ -362,10 +444,11 @@ class OptimizationEngine:
 
             return float(np.mean(scores))
 
+        # Both metrics are oriented so that
+        # higher values represent better performance.
+
         study = optuna.create_study(
             direction="maximize"
-            if self.task_type == "classification"
-            else "minimize"
         )
 
         study.optimize(
@@ -374,29 +457,90 @@ class OptimizationEngine:
             show_progress_bar=False
         )
 
-        best_model = self._build_model(
+        optimized_cv_score = float(
+            study.best_value
+        )
+
+        # --------------------------------------
+        # OPTIMIZED MODEL
+        # --------------------------------------
+
+        optimized_model = self._build_model(
             model_name,
             study.best_trial
         )
+
+        # --------------------------------------
+        # AUTOMATIC MODEL SELECTION
+        # --------------------------------------
+
+        if optimized_cv_score > baseline_cv_score:
+
+            selected_model = optimized_model
+
+            selected_model_name = "Optimized Model"
+
+            selection_reason = (
+                "Optimized model achieved a better "
+                "cross-validation score."
+            )
+
+        else:
+
+            selected_model = baseline_model
+
+            selected_model_name = "Baseline Model"
+
+            selection_reason = (
+                "Baseline model achieved an equal or better "
+                "cross-validation score. Optimization was "
+                "not accepted."
+            )
+
+        # --------------------------------------
+        # TEST SET EVALUATION
+        # --------------------------------------
 
         baseline_test_metrics = self._evaluate_model(
             baseline_model
         )
 
         optimized_test_metrics = self._evaluate_model(
-            best_model
+            optimized_model
         )
 
+        selected_test_metrics = self._evaluate_model(
+            selected_model
+        )
+
+        # --------------------------------------
+        # FINAL RESULTS
+        # --------------------------------------
+
         return {
+
             "Model": model_name,
+
             "Baseline CV Score": round(
-                float(np.mean(baseline_scores)), 4
+                baseline_cv_score, 4
             ),
+
             "Optimized CV Score": round(
-                float(study.best_value), 4
+                optimized_cv_score, 4
             ),
+
             "Best Parameters": study.best_params,
+
             "Baseline Test Metrics": baseline_test_metrics,
+
             "Optimized Test Metrics": optimized_test_metrics,
-            "Best Model": best_model
+
+            "Selected Model": selected_model_name,
+
+            "Selection Reason": selection_reason,
+
+            "Selected Test Metrics": selected_test_metrics,
+
+            "Best Model": selected_model
+
         }

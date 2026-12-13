@@ -1,0 +1,12 @@
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.env
+.streamlit/secrets.toml
+data/
+models/
+reports/
+.ipynb_checkpoints/
+.pytest_cache/
+.mypy_cache/

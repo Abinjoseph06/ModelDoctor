@@ -1,5 +1,6 @@
 import streamlit as st
 import pandas as pd
+from src.visualization.dashboard import render_optimization_dashboard
 
 from src.diagnostics.data_quality import DataQualityAnalyzer
 from src.diagnostics.dataset_inspector import DatasetInspector
@@ -145,6 +146,8 @@ if uploaded_file is not None:
             st.success(
                 "Dataset inspection and initial data quality diagnosis completed successfully."
             )
+            # Model Optimization Dashboard
+            render_optimization_dashboard(df)
 
     except Exception as error:
         st.error(f"Unable to inspect the dataset: {error}")
