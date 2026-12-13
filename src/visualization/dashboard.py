@@ -1,6 +1,7 @@
 import streamlit as st
 import pandas as pd
 
+from src.visualization.explainability_engine import ExplainabilityEngine
 from src.models.training_engine import MLTrainingEngine
 from src.optimization.intervention_engine import InterventionEngine
 from src.optimization.optimization_engine import OptimizationEngine
@@ -133,9 +134,14 @@ def render_optimization_dashboard(df):
 
             }
 
-            # Clear old independent Optuna results.
+            # Clear results from previous runs.
             st.session_state.pop(
                 "integrated_optuna_results",
+                None
+            )
+
+            st.session_state.pop(
+                "modeldoctor_explainability",
                 None
             )
 
@@ -193,7 +199,7 @@ def render_optimization_dashboard(df):
     # =====================================================
 
     st.divider()
-    st.subheader("Automatic Task Detection")
+    st.subheader("4. Automatic Task Detection")
 
     col1, col2, col3 = st.columns(3)
 
@@ -221,7 +227,7 @@ def render_optimization_dashboard(df):
     # =====================================================
 
     st.divider()
-    st.header("7. Data Intervention Analysis")
+    st.header("5. Data Intervention Analysis")
 
     st.write(
         "The following interventions were evaluated using "
@@ -259,7 +265,7 @@ def render_optimization_dashboard(df):
     # 6. SELECTED INTERVENTION CONFIGURATION
     # =====================================================
 
-    st.subheader("Selected Intervention Configuration")
+    st.subheader("6. Selected Intervention Configuration")
 
     config_rows = [
 
@@ -336,7 +342,7 @@ def render_optimization_dashboard(df):
     # 7. APPLIED TRAINING INTERVENTIONS
     # =====================================================
 
-    st.subheader("Interventions Applied During Training")
+    st.subheader("7. Interventions Applied During Training")
 
     applied_interventions = saved[
         "applied_interventions"
@@ -412,7 +418,7 @@ def render_optimization_dashboard(df):
     # =====================================================
 
     st.divider()
-    st.subheader("Selected Machine Learning Model")
+    st.subheader("9. Selected Machine Learning Model")
 
     best_model_name = training_results["best_model_name"]
 
@@ -430,7 +436,7 @@ def render_optimization_dashboard(df):
     # =====================================================
 
     st.divider()
-    st.subheader("Final Test Set Performance")
+    st.subheader("10. Final Test Set Performance")
 
     st.write(
         "These metrics evaluate the selected intervention-aware "
@@ -468,11 +474,212 @@ def render_optimization_dashboard(df):
         )
 
     # =====================================================
-    # 11. MODEL TRAINING SUMMARY
+    # 11. MODEL EXPLAINABILITY
     # =====================================================
 
     st.divider()
-    st.subheader("ModelDoctor Diagnosis Summary")
+    st.header("11. Model Explainability")
+
+    st.write(
+        "Understand how the selected machine learning model "
+        "uses input features through Permutation Feature Importance "
+        "and SHAP explanations."
+    )
+
+    if st.button(
+        "Generate Model Explanations",
+        key="generate_model_explanations"
+    ):
+
+        try:
+
+            with st.spinner(
+                "Generating permutation importance and SHAP explanations..."
+            ):
+
+                explainability_engine = ExplainabilityEngine(
+                    trained_model=training_results["best_model"],
+                    X_train=training_results["X_train"],
+                    X_test=training_results["X_test"],
+                    task_type=detected_task
+                )
+
+                explainability_engine.set_test_target(
+                    training_results["y_test"]
+                )
+
+                # -----------------------------------------
+                # PERMUTATION FEATURE IMPORTANCE
+                # -----------------------------------------
+
+                permutation_results = (
+                    explainability_engine.calculate_permutation_importance()
+                )
+
+                # -----------------------------------------
+                # GLOBAL SHAP EXPLANATION
+                # -----------------------------------------
+
+                global_shap_results = (
+                    explainability_engine.generate_global_explanation(
+                        sample_size=min(
+                            20,
+                            len(training_results["X_test"])
+                        )
+                    )
+                )
+
+                # -----------------------------------------
+                # LOCAL SHAP EXPLANATION
+                # -----------------------------------------
+
+                local_shap_results = (
+                    explainability_engine.explain_predictions(
+                        sample_size=min(
+                            5,
+                            len(training_results["X_test"])
+                        )
+                    )
+                )
+
+                # -----------------------------------------
+                # SAVE EXPLANATIONS
+                # -----------------------------------------
+
+                st.session_state[
+                    "modeldoctor_explainability"
+                ] = {
+
+                    "target": target_column,
+
+                    "model": best_model_name,
+
+                    "permutation": permutation_results,
+
+                    "global_shap": global_shap_results,
+
+                    "local_shap": local_shap_results
+
+                }
+
+            st.success(
+                "Model explanations generated successfully!"
+            )
+
+        except Exception as error:
+
+            st.error(
+                f"Explainability generation failed: {error}"
+            )
+
+            st.exception(error)
+
+    # =====================================================
+    # DISPLAY EXPLAINABILITY RESULTS
+    # =====================================================
+
+    if "modeldoctor_explainability" in st.session_state:
+
+        explanation = st.session_state[
+            "modeldoctor_explainability"
+        ]
+
+        if (
+            explanation["target"] == target_column
+            and explanation["model"] == best_model_name
+        ):
+
+            # ---------------------------------------------
+            # PERMUTATION IMPORTANCE
+            # ---------------------------------------------
+
+            st.subheader("Permutation Feature Importance")
+
+            st.write(
+                "Measures how much model performance changes "
+                "when each feature is randomly shuffled. "
+                "A larger positive value indicates greater "
+                "importance to model performance."
+            )
+
+            permutation_df = explanation["permutation"]
+
+            st.dataframe(
+                permutation_df,
+                use_container_width=True,
+                hide_index=True
+            )
+
+            if not permutation_df.empty:
+
+                permutation_chart = permutation_df.set_index(
+                    "Feature"
+                )[["Importance"]]
+
+                st.bar_chart(permutation_chart)
+
+            st.divider()
+
+            # ---------------------------------------------
+            # GLOBAL SHAP
+            # ---------------------------------------------
+
+            st.subheader("Global SHAP Explanation")
+
+            st.write(
+                "Shows the average absolute SHAP contribution "
+                "of each feature across the explained test samples."
+            )
+
+            global_shap_df = explanation["global_shap"]
+
+            st.dataframe(
+                global_shap_df,
+                use_container_width=True,
+                hide_index=True
+            )
+
+            if not global_shap_df.empty:
+
+                shap_chart = global_shap_df.set_index(
+                    "Feature"
+                )[["Mean Absolute SHAP Value"]]
+
+                st.bar_chart(shap_chart)
+
+            st.divider()
+
+            # ---------------------------------------------
+            # LOCAL SHAP
+            # ---------------------------------------------
+
+            st.subheader("Individual Prediction Explanations")
+
+            st.write(
+                "The following table shows the absolute SHAP "
+                "contribution of each feature for individual "
+                "test predictions."
+            )
+
+            local_shap_df = explanation["local_shap"]
+
+            st.dataframe(
+                local_shap_df,
+                use_container_width=True
+            )
+
+            st.caption(
+                "These SHAP values represent feature contribution "
+                "magnitudes. They do not show whether a feature "
+                "increases or decreases the prediction."
+            )
+
+    # =====================================================
+    # 12. MODEL TRAINING SUMMARY
+    # =====================================================
+
+    st.divider()
+    st.header("12. ModelDoctor Diagnosis Summary")
 
     st.write(f"- Target variable: **{target_column}**")
 
@@ -506,11 +713,11 @@ def render_optimization_dashboard(df):
     )
 
     # =====================================================
-    # 12. SEPARATE OPTUNA OPTIMIZATION
+    # 13. SEPARATE OPTUNA OPTIMIZATION
     # =====================================================
 
     st.divider()
-    st.header("9. Hyperparameter Optimization")
+    st.header("13. Hyperparameter Optimization")
 
     st.warning(
         "Optuna currently operates on the original uploaded dataset "
@@ -601,7 +808,7 @@ def render_optimization_dashboard(df):
             st.exception(error)
 
     # =====================================================
-    # 13. DISPLAY OPTUNA RESULTS
+    # 14. DISPLAY OPTUNA RESULTS
     # =====================================================
 
     if "integrated_optuna_results" in st.session_state:
