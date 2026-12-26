@@ -1,5 +1,10 @@
+
+import logging
+
 import pandas as pd
 import numpy as np
+
+from sklearn.base import BaseEstimator, TransformerMixin
 
 from sklearn.model_selection import (
     cross_val_score,
@@ -9,8 +14,14 @@ from sklearn.model_selection import (
 
 from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler, OneHotEncoder
+
+from sklearn.preprocessing import (
+    StandardScaler,
+    OneHotEncoder
+)
+
 from sklearn.impute import SimpleImputer
+from sklearn.feature_extraction.text import TfidfVectorizer
 
 from sklearn.linear_model import (
     LogisticRegression,
@@ -30,6 +41,7 @@ from sklearn.ensemble import (
 )
 
 from sklearn.svm import SVC, SVR
+
 from sklearn.neighbors import KNeighborsClassifier
 
 from sklearn.metrics import (
@@ -49,6 +61,119 @@ from src.optimization.data_splitter import SharedDataSplitter
 from src.optimization.intervention_engine import IQRClipper
 
 
+# =====================================================
+# BACKEND LOGGER
+# =====================================================
+
+logger = logging.getLogger("ModelDoctor")
+
+
+# =====================================================
+# CUSTOM TRANSFORMER: DATETIME EXTRACTION
+# =====================================================
+
+class DateTimeFeatureExtractor(BaseEstimator, TransformerMixin):
+
+    def fit(self, X, y=None):
+        return self
+
+    def transform(self, X):
+
+        dataframe = pd.DataFrame(X)
+
+        extracted_features = []
+
+        for column in dataframe.columns:
+
+            dates = pd.to_datetime(
+                dataframe[column],
+                errors="coerce",
+                utc=True
+            )
+
+            day_of_week = dates.dt.dayofweek
+
+            extracted_features.extend([
+
+                dates.dt.year.to_numpy(dtype=float),
+
+                dates.dt.month.to_numpy(dtype=float),
+
+                dates.dt.day.to_numpy(dtype=float),
+
+                day_of_week.to_numpy(dtype=float),
+
+                dates.dt.dayofyear.to_numpy(dtype=float),
+
+                dates.dt.hour.to_numpy(dtype=float),
+
+                dates.dt.minute.to_numpy(dtype=float),
+
+                dates.dt.second.to_numpy(dtype=float),
+
+                dates.dt.quarter.to_numpy(dtype=float),
+
+                dates.dt.is_month_start.astype(float).to_numpy(),
+
+                dates.dt.is_month_end.astype(float).to_numpy(),
+
+                (day_of_week >= 5).astype(float).to_numpy()
+
+            ])
+
+        if not extracted_features:
+            return np.empty((len(dataframe), 0))
+
+        return np.column_stack(extracted_features)
+# =====================================================
+# CUSTOM TRANSFORMER: TEXT NORMALIZATION
+# =====================================================
+
+class TextNormalizer(BaseEstimator, TransformerMixin):
+
+    def fit(self, X, y=None):
+        return self
+
+    def transform(self, X):
+
+        dataframe = pd.DataFrame(X)
+
+        text = dataframe.iloc[:, 0]
+
+        return (
+            text.fillna("")
+            .astype(str)
+            .to_numpy()
+        )
+
+
+# =====================================================
+# CUSTOM TRANSFORMER: BOOLEAN TO NUMERIC
+# =====================================================
+
+class BooleanToNumericTransformer(BaseEstimator, TransformerMixin):
+
+    def fit(self, X, y=None):
+        return self
+
+    def transform(self, X):
+
+        dataframe = pd.DataFrame(X)
+
+        dataframe = dataframe.apply(
+            pd.to_numeric,
+            errors="coerce"
+        )
+
+        return dataframe.astype(
+            np.float64
+        ).to_numpy()
+
+
+# =====================================================
+# MAIN TRAINING ENGINE
+# =====================================================
+
 class MLTrainingEngine:
 
     def __init__(
@@ -62,7 +187,12 @@ class MLTrainingEngine:
         intervention_config=None
     ):
 
+        logger.info("=" * 60)
+        logger.info("INITIALIZING MODELDOCTOR TRAINING ENGINE")
+        logger.info("=" * 60)
+
         self.df = dataframe.copy()
+
         self.target_column = target_column
         self.random_state = random_state
         self.test_size = test_size
@@ -80,17 +210,25 @@ class MLTrainingEngine:
             raise ValueError("No usable records remain.")
 
         if task_type.lower() == "auto":
+
             self.task_type = self.detect_task_type()
+
         else:
+
             self.task_type = task_type.lower()
 
         if self.task_type not in [
             "classification",
             "regression"
         ]:
+
             raise ValueError(
                 "Task type must be classification, regression or auto."
             )
+
+        logger.info("Target column: %s", target_column)
+        logger.info("Detected task: %s", self.task_type)
+        logger.info("Dataset shape: %s", self.df.shape)
 
         if self.intervention_config:
 
@@ -106,6 +244,7 @@ class MLTrainingEngine:
                 config_target is not None
                 and config_target != target_column
             ):
+
                 raise ValueError(
                     "Intervention configuration target does not match."
                 )
@@ -114,25 +253,36 @@ class MLTrainingEngine:
                 config_task is not None
                 and config_task != self.task_type
             ):
+
                 raise ValueError(
                     "Intervention configuration task type does not match."
                 )
+
+        # ---------------------------------------------
+        # SHARED DATA SPLIT
+        # ---------------------------------------------
 
         if shared_split is not None:
 
             self.shared_split = shared_split
 
             if shared_split["target_column"] != target_column:
+
                 raise ValueError(
                     "Shared split target does not match target_column."
                 )
 
             if shared_split["task_type"] != self.task_type:
+
                 raise ValueError(
                     "Shared split task type does not match."
                 )
 
+            logger.info("Using existing shared train/test split.")
+
         else:
+
+            logger.info("Creating shared train/test split.")
 
             self.splitter = SharedDataSplitter(
                 dataframe=self.df,
@@ -164,6 +314,8 @@ class MLTrainingEngine:
 
         self.apply_intervention_configuration()
 
+        logger.info("Training engine initialized successfully.")
+
     # =====================================================
     # 1. AUTOMATIC TASK DETECTION
     # =====================================================
@@ -175,17 +327,20 @@ class MLTrainingEngine:
         unique_values = target.nunique()
 
         if unique_values < 2:
+
             raise ValueError(
                 "Target must contain at least two unique values."
             )
 
         if not pd.api.types.is_numeric_dtype(target):
+
             return "classification"
 
         if (
             pd.api.types.is_bool_dtype(target)
             or unique_values <= 20
         ):
+
             return "classification"
 
         return "regression"
@@ -201,26 +356,25 @@ class MLTrainingEngine:
         if not config:
             return
 
+        logger.info("Applying configured data interventions.")
+
         # ---------------------------------------------
         # DUPLICATE REMOVAL
-        # Training data only. Test data remains untouched.
         # ---------------------------------------------
 
         if config.get("remove_duplicates", False):
 
+            logger.info("Applying duplicate removal.")
+
             training_data = self.X_train.copy()
 
-            training_data[self.target_column] = (
-                self.y_train
-            )
+            training_data[self.target_column] = self.y_train
 
             original_rows = len(training_data)
 
             training_data = training_data.drop_duplicates()
 
-            removed_rows = (
-                original_rows - len(training_data)
-            )
+            removed_rows = original_rows - len(training_data)
 
             self.X_train = training_data.drop(
                 columns=[self.target_column]
@@ -232,6 +386,11 @@ class MLTrainingEngine:
 
             self.applied_interventions.append(
                 f"Duplicate removal: {removed_rows} rows removed"
+            )
+
+            logger.info(
+                "Duplicate removal completed. Removed: %s",
+                removed_rows
             )
 
         # ---------------------------------------------
@@ -265,12 +424,19 @@ class MLTrainingEngine:
                     + ", ".join(existing_features)
                 )
 
+                logger.info(
+                    "Removed constant features: %s",
+                    existing_features
+                )
+
         if self.X_train.empty:
+
             raise ValueError(
                 "No features remain after applying interventions."
             )
 
         if self.X_train.columns.tolist() != self.X_test.columns.tolist():
+
             raise ValueError(
                 "Training and testing feature columns do not match."
             )
@@ -281,6 +447,8 @@ class MLTrainingEngine:
 
     def prepare_data(self):
 
+        logger.info("Preparing training data.")
+
         X = self.X_train
         y = self.y_train
 
@@ -288,6 +456,7 @@ class MLTrainingEngine:
             raise ValueError("No input features found.")
 
         if y.nunique() < 2:
+
             raise ValueError(
                 "Training target must contain at least two unique values."
             )
@@ -295,6 +464,7 @@ class MLTrainingEngine:
         if self.task_type == "classification":
 
             if y.value_counts().min() < 2:
+
                 raise ValueError(
                     "Each classification class needs at least "
                     "two training records."
@@ -303,25 +473,245 @@ class MLTrainingEngine:
         if self.task_type == "regression":
 
             if not pd.api.types.is_numeric_dtype(y):
+
                 raise ValueError(
                     "Regression target must be numerical."
                 )
 
+        logger.info(
+            "Training data prepared: %s rows, %s features.",
+            X.shape[0],
+            X.shape[1]
+        )
+
         return X, y
 
     # =====================================================
-    # 4. PREPROCESSING PIPELINE
+    # 4. AUTOMATIC DATA TYPE DETECTION
+    # =====================================================
+
+    def detect_feature_types(self, X):
+
+        logger.info("Starting automatic data type detection.")
+
+        numeric_features = []
+        categorical_features = []
+        boolean_features = []
+        datetime_features = []
+        text_features = []
+        identifier_features = []
+
+        for column in X.columns:
+
+            series = X[column]
+
+            column_name = str(column).lower()
+
+            # -----------------------------------------
+            # IDENTIFIER DETECTION
+            # -----------------------------------------
+
+            id_keywords = [
+                "id",
+                "uuid",
+                "identifier",
+                "record_number",
+                "serial_number"
+            ]
+
+            name_is_identifier = (
+                column_name in id_keywords
+                or column_name.endswith("_id")
+                or column_name.startswith("id_")
+            )
+
+            unique_ratio = (
+                series.nunique(dropna=True)
+                / max(series.notna().sum(), 1)
+            )
+
+            is_boolean = pd.api.types.is_bool_dtype(series)
+
+            looks_like_identifier = (
+                name_is_identifier
+                or (
+                    unique_ratio >= 0.98
+                    and len(series) >= 50
+                    and series.nunique(dropna=True) > 2
+                    and not is_boolean
+                    and not pd.api.types.is_datetime64_any_dtype(series)
+                )
+            )
+
+            if looks_like_identifier:
+
+                identifier_features.append(column)
+
+                continue
+
+            # -----------------------------------------
+            # BOOLEAN DETECTION
+            # -----------------------------------------
+
+            if pd.api.types.is_bool_dtype(series):
+
+                boolean_features.append(column)
+
+                continue
+
+            # -----------------------------------------
+            # NUMERIC DETECTION
+            # -----------------------------------------
+
+            if pd.api.types.is_numeric_dtype(series):
+
+                numeric_features.append(column)
+
+                continue
+
+            # -----------------------------------------
+            # DATETIME DETECTION
+            # -----------------------------------------
+
+            if pd.api.types.is_datetime64_any_dtype(series):
+
+                datetime_features.append(column)
+
+                continue
+
+            # -----------------------------------------
+            # OBJECT / STRING ANALYSIS
+            # -----------------------------------------
+
+            non_null = series.dropna()
+
+            if non_null.empty:
+
+                categorical_features.append(column)
+
+                continue
+
+            sample = non_null.astype(str).head(1000)
+
+            name_suggests_date = any(
+                keyword in column_name
+                for keyword in [
+                    "date",
+                    "time",
+                    "timestamp",
+                    "datetime"
+                ]
+            )
+
+            has_date_pattern = sample.str.contains(
+                r"[-/:T]",
+                regex=True
+            ).mean() >= 0.5
+
+            has_month_name = sample.str.contains(
+                r"[A-Za-z]{3,}",
+                regex=True
+            ).mean() >= 0.5
+
+            is_date_candidate = (
+                name_suggests_date
+                or has_date_pattern
+                or has_month_name
+            )
+
+            if is_date_candidate:
+
+                parsed_dates = pd.to_datetime(
+                    sample,
+                    errors="coerce",
+                    utc=True
+                )
+
+                date_ratio = parsed_dates.notna().mean()
+
+                if date_ratio >= 0.80:
+
+                    datetime_features.append(column)
+
+                    continue
+
+            # -----------------------------------------
+            # TEXT VS CATEGORICAL DETECTION
+            # -----------------------------------------
+
+            average_length = sample.str.len().mean()
+
+            unique_values = non_null.nunique()
+
+            if (
+                average_length >= 30
+                or (
+                    average_length >= 15
+                    and unique_values > 20
+                )
+            ):
+
+                text_features.append(column)
+
+            else:
+
+                categorical_features.append(column)
+
+        logger.info(
+            "Numerical columns: %s",
+            numeric_features
+        )
+
+        logger.info(
+            "Categorical columns: %s",
+            categorical_features
+        )
+
+        logger.info(
+            "Boolean columns: %s",
+            boolean_features
+        )
+
+        logger.info(
+            "DateTime columns: %s",
+            datetime_features
+        )
+
+        logger.info(
+            "Text columns: %s",
+            text_features
+        )
+
+        logger.info(
+            "Identifier columns excluded: %s",
+            identifier_features
+        )
+
+        return {
+
+            "numeric": numeric_features,
+
+            "categorical": categorical_features,
+
+            "boolean": boolean_features,
+
+            "datetime": datetime_features,
+
+            "text": text_features,
+
+            "identifier": identifier_features
+
+        }
+
+    # =====================================================
+    # 5. UNIVERSAL PREPROCESSING PIPELINE
     # =====================================================
 
     def create_preprocessor(self, X):
 
-        numeric_features = X.select_dtypes(
-            include=np.number
-        ).columns.tolist()
+        logger.info("Building universal preprocessing pipeline.")
 
-        categorical_features = X.select_dtypes(
-            exclude=np.number
-        ).columns.tolist()
+        feature_types = self.detect_feature_types(X)
 
         transformers = []
 
@@ -335,15 +725,23 @@ class MLTrainingEngine:
             False
         )
 
+        # ---------------------------------------------
+        # NUMERICAL FEATURES
+        # ---------------------------------------------
+
+        numeric_features = feature_types["numeric"]
+
         if numeric_features:
 
             numeric_steps = [
+
                 (
                     "imputer",
                     SimpleImputer(
                         strategy=imputation_strategy
                     )
                 )
+
             ]
 
             if clip_outliers:
@@ -374,21 +772,70 @@ class MLTrainingEngine:
                 )
             )
 
+        # ---------------------------------------------
+        # BOOLEAN FEATURES
+        # ---------------------------------------------
+
+        boolean_features = feature_types["boolean"]
+
+        if boolean_features:
+
+            boolean_pipeline = Pipeline([
+
+                (
+                    "boolean_converter",
+                    BooleanToNumericTransformer()
+                ),
+
+                (
+                    "imputer",
+                    SimpleImputer(
+                        strategy="constant",
+                        fill_value=0
+                    )
+                ),
+
+                (
+                    "scaler",
+                    StandardScaler()
+                )
+
+            ])
+
+            transformers.append(
+                (
+                    "boolean",
+                    boolean_pipeline,
+                    boolean_features
+                )
+            )
+
+        # ---------------------------------------------
+        # CATEGORICAL FEATURES
+        # ---------------------------------------------
+
+        categorical_features = (
+            feature_types["categorical"]
+        )
+
         if categorical_features:
 
             categorical_pipeline = Pipeline([
+
                 (
                     "imputer",
                     SimpleImputer(
                         strategy="most_frequent"
                     )
                 ),
+
                 (
                     "encoder",
                     OneHotEncoder(
                         handle_unknown="ignore"
                     )
                 )
+
             ])
 
             transformers.append(
@@ -399,20 +846,113 @@ class MLTrainingEngine:
                 )
             )
 
-        if not transformers:
-            raise ValueError(
-                "No usable input features found."
+        # ---------------------------------------------
+        # DATETIME FEATURES
+        # ---------------------------------------------
+
+        datetime_features = feature_types["datetime"]
+
+        if datetime_features:
+
+            datetime_pipeline = Pipeline([
+
+                (
+                    "extractor",
+                    DateTimeFeatureExtractor()
+                ),
+
+                (
+                    "imputer",
+                    SimpleImputer(
+                        strategy="median"
+                    )
+                ),
+
+                (
+                    "scaler",
+                    StandardScaler()
+                )
+
+            ])
+
+            transformers.append(
+                (
+                    "datetime",
+                    datetime_pipeline,
+                    datetime_features
+                )
             )
 
-        return ColumnTransformer(
-            transformers=transformers
+        # ---------------------------------------------
+        # TEXT FEATURES
+        # ---------------------------------------------
+
+        text_features = feature_types["text"]
+
+        for index, column in enumerate(text_features):
+
+            text_pipeline = Pipeline([
+
+                (
+                    "normalizer",
+                    TextNormalizer()
+                ),
+
+                (
+                    "tfidf",
+                    TfidfVectorizer(
+                        max_features=1000,
+                        ngram_range=(1, 2),
+                        sublinear_tf=True
+                    )
+                )
+
+            ])
+
+            transformers.append(
+                (
+                    f"text_{index}",
+                    text_pipeline,
+                    [column]
+                )
+            )
+
+        # ---------------------------------------------
+        # IDENTIFIER FEATURES
+        # ---------------------------------------------
+
+        if feature_types["identifier"]:
+
+            logger.warning(
+                "Identifier columns will be excluded from training."
+            )
+
+        if not transformers:
+
+            raise ValueError(
+                "No usable features found after data type detection."
+            )
+
+        preprocessor = ColumnTransformer(
+            transformers=transformers,
+            remainder="drop"
         )
 
+        logger.info(
+            "Universal preprocessing pipeline created successfully."
+        )
+
+        return preprocessor
+
     # =====================================================
-    # 5. BUILD TRAINING PIPELINE
+    # 6. BUILD TRAINING PIPELINE
     # =====================================================
 
     def create_training_pipeline(self, X, algorithm):
+
+        logger.info(
+            "Creating preprocessing and model pipeline."
+        )
 
         preprocessor = self.create_preprocessor(X)
 
@@ -423,34 +963,45 @@ class MLTrainingEngine:
 
         if resampling == "random_over":
 
+            logger.info(
+                "Random oversampling enabled."
+            )
+
             return ImbPipeline([
+
                 (
                     "preprocessor",
                     preprocessor
                 ),
+
                 (
                     "sampler",
                     RandomOverSampler(
                         random_state=self.random_state
                     )
                 ),
+
                 (
                     "model",
                     algorithm
                 )
+
             ])
 
         elif resampling == "none":
 
             return Pipeline([
+
                 (
                     "preprocessor",
                     preprocessor
                 ),
+
                 (
                     "model",
                     algorithm
                 )
+
             ])
 
         else:
@@ -460,7 +1011,7 @@ class MLTrainingEngine:
             )
 
     # =====================================================
-    # 6. AUTOMATIC ALGORITHM SELECTION
+    # 7. AUTOMATIC ALGORITHM SELECTION
     # =====================================================
 
     def get_models(self, training_rows):
@@ -495,6 +1046,7 @@ class MLTrainingEngine:
                         max(1, training_rows // 2)
                     )
                 )
+
             }
 
         return {
@@ -515,10 +1067,11 @@ class MLTrainingEngine:
             ),
 
             "SVR": SVR()
+
         }
 
     # =====================================================
-    # 7. CROSS-VALIDATION CONFIGURATION
+    # 8. CROSS-VALIDATION CONFIGURATION
     # =====================================================
 
     def get_cross_validation(self, y_train):
@@ -532,6 +1085,7 @@ class MLTrainingEngine:
             splits = min(5, smallest_class)
 
             if splits < 2:
+
                 raise ValueError(
                     "Not enough samples for stratified cross-validation."
                 )
@@ -545,6 +1099,7 @@ class MLTrainingEngine:
         splits = min(5, len(y_train))
 
         if splits < 2:
+
             raise ValueError(
                 "Not enough samples for cross-validation."
             )
@@ -556,7 +1111,7 @@ class MLTrainingEngine:
         )
 
     # =====================================================
-    # 8. CLASSIFICATION METRICS
+    # 9. CLASSIFICATION METRICS
     # =====================================================
 
     def classification_metrics(self, y_true, predictions):
@@ -593,10 +1148,11 @@ class MLTrainingEngine:
                     zero_division=0
                 ), 4
             )
+
         }
 
     # =====================================================
-    # 9. REGRESSION METRICS
+    # 10. REGRESSION METRICS
     # =====================================================
 
     def regression_metrics(self, y_true, predictions):
@@ -622,13 +1178,20 @@ class MLTrainingEngine:
             "R2 Score": round(
                 r2_score(y_true, predictions), 4
             ) if len(y_true) >= 2 else np.nan
+
         }
 
     # =====================================================
-    # 10. AUTOMATIC MODEL TRAINING
+    # 11. AUTOMATIC MODEL TRAINING
     # =====================================================
 
     def train_models(self, test_size=None):
+
+        log_separator = "=" * 60
+
+        logger.info(log_separator)
+        logger.info("STARTING CLASSICAL ML MODEL TRAINING")
+        logger.info(log_separator)
 
         X_train, y_train = self.prepare_data()
 
@@ -647,17 +1210,40 @@ class MLTrainingEngine:
             len(X_train)
         )
 
+        logger.info(
+            "Number of candidate models: %s",
+            len(models)
+        )
+
         results = []
+
         trained_models = {}
+
         errors = {}
 
+        # ---------------------------------------------
+        # INDIVIDUAL MODEL TRAINING
+        # ---------------------------------------------
+
         for name, algorithm in models.items():
+
+            logger.info("-" * 50)
+
+            logger.info(
+                "MODEL TRAINING STARTED: %s",
+                name
+            )
 
             try:
 
                 pipeline = self.create_training_pipeline(
                     X_train,
                     algorithm
+                )
+
+                logger.info(
+                    "%s: Starting cross-validation.",
+                    name
                 )
 
                 cv_scores = cross_val_score(
@@ -673,19 +1259,50 @@ class MLTrainingEngine:
                     np.mean(cv_scores)
                 )
 
-                # Fit final pipeline on training data.
+                logger.info(
+                    "%s: Cross-validation completed. Score: %.4f",
+                    name,
+                    cv_score
+                )
+
+                # -------------------------------------
+                # FINAL MODEL FITTING
+                # -------------------------------------
+
+                logger.info(
+                    "%s: Fitting final model.",
+                    name
+                )
+
                 pipeline.fit(
                     X_train,
                     y_train
                 )
 
+                logger.info(
+                    "%s: Model fitting completed.",
+                    name
+                )
+
+                # -------------------------------------
+                # TRAINING PREDICTIONS
+                # -------------------------------------
+
                 train_predictions = pipeline.predict(
                     X_train
                 )
 
+                # -------------------------------------
+                # TEST PREDICTIONS
+                # -------------------------------------
+
                 test_predictions = pipeline.predict(
                     X_test
                 )
+
+                # -------------------------------------
+                # METRICS
+                # -------------------------------------
 
                 if self.task_type == "classification":
 
@@ -700,8 +1317,13 @@ class MLTrainingEngine:
                     )
 
                     result = {
+
                         "Model": name,
-                        "CV F1 Score": round(cv_score, 4)
+
+                        "CV F1 Score": round(
+                            cv_score, 4
+                        )
+
                     }
 
                 else:
@@ -717,8 +1339,13 @@ class MLTrainingEngine:
                     )
 
                     result = {
+
                         "Model": name,
-                        "CV RMSE": round(-cv_score, 4)
+
+                        "CV RMSE": round(
+                            -cv_score, 4
+                        )
+
                     }
 
                 for metric in train_metrics:
@@ -735,19 +1362,46 @@ class MLTrainingEngine:
 
                 trained_models[name] = pipeline
 
+                logger.info(
+                    "%s: Evaluation completed.",
+                    name
+                )
+
+                logger.info(
+                    "%s: Training and evaluation successful.",
+                    name
+                )
+
             except Exception as error:
 
                 errors[name] = str(error)
 
+                logger.exception(
+                    "%s: Model training failed.",
+                    name
+                )
+
+        # ---------------------------------------------
+        # CHECK SUCCESSFUL MODELS
+        # ---------------------------------------------
+
         if not results:
+
+            logger.error(
+                "All candidate models failed."
+            )
 
             raise RuntimeError(
                 f"No models trained successfully. Errors: {errors}"
             )
 
         # =================================================
-        # 11. AUTOMATIC ALGORITHM RANKING
+        # 12. AUTOMATIC ALGORITHM RANKING
         # =================================================
+
+        logger.info(
+            "Starting model comparison and ranking."
+        )
 
         results_df = pd.DataFrame(results)
 
@@ -770,12 +1424,29 @@ class MLTrainingEngine:
         )
 
         # =================================================
-        # 12. SELECT BEST ALGORITHM
+        # 13. SELECT BEST ALGORITHM
         # =================================================
 
         best_model_name = results_df.iloc[0]["Model"]
 
         best_model = trained_models[best_model_name]
+
+        logger.info(
+            "BEST MODEL SELECTED: %s",
+            best_model_name
+        )
+
+        logger.info(
+            "Model selection based on cross-validation performance."
+        )
+
+        logger.info(log_separator)
+
+        logger.info(
+            "ALL MODEL TRAINING OPERATIONS COMPLETED."
+        )
+
+        logger.info(log_separator)
 
         return {
 

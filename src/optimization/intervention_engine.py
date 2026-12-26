@@ -1,13 +1,26 @@
+import logging
+
 import numpy as np
 import pandas as pd
 
-from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.base import BaseEstimator, TransformerMixin, clone
 from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler, OneHotEncoder, OrdinalEncoder
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
 from sklearn.impute import SimpleImputer
-from sklearn.model_selection import StratifiedKFold, KFold, cross_val_score
-from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.feature_extraction.text import TfidfVectorizer
+
+from sklearn.model_selection import (
+    StratifiedKFold,
+    KFold,
+    cross_val_score
+)
+
+from sklearn.ensemble import (
+    RandomForestClassifier,
+    RandomForestRegressor
+)
+
 from sklearn.metrics import (
     accuracy_score,
     f1_score,
@@ -15,12 +28,14 @@ from sklearn.metrics import (
     mean_squared_error,
     r2_score
 )
-from sklearn.base import clone
 
 from imblearn.pipeline import Pipeline as ImbPipeline
-from imblearn.over_sampling import SMOTE, SMOTENC, RandomOverSampler
+from imblearn.over_sampling import RandomOverSampler
 
 from src.optimization.data_splitter import SharedDataSplitter
+
+
+logger = logging.getLogger("ModelDoctor")
 
 
 # =========================================================
@@ -68,6 +83,107 @@ class IQRClipper(BaseEstimator, TransformerMixin):
 
 
 # =========================================================
+# DATETIME FEATURE EXTRACTOR
+# =========================================================
+
+class DateTimeFeatureExtractor(BaseEstimator, TransformerMixin):
+
+    def fit(self, X, y=None):
+        return self
+
+    def transform(self, X):
+
+        dataframe = pd.DataFrame(X)
+
+        extracted_features = []
+
+        for column in dataframe.columns:
+
+            dates = pd.to_datetime(
+                dataframe[column],
+                errors="coerce",
+                utc=True
+            )
+
+            extracted_features.extend([
+
+                dates.dt.year.to_numpy(dtype=float),
+
+                dates.dt.month.to_numpy(dtype=float),
+
+                dates.dt.day.to_numpy(dtype=float),
+
+                dates.dt.dayofweek.to_numpy(dtype=float),
+
+                dates.dt.dayofyear.to_numpy(dtype=float),
+
+                dates.dt.hour.to_numpy(dtype=float),
+
+                dates.dt.minute.to_numpy(dtype=float),
+
+                dates.dt.second.to_numpy(dtype=float),
+
+                dates.dt.quarter.to_numpy(dtype=float),
+
+                dates.dt.is_month_start.astype(float).to_numpy(),
+
+                dates.dt.is_month_end.astype(float).to_numpy(),
+
+                (dates.dt.dayofweek >= 5).astype(float).to_numpy()
+
+            ])
+
+        if not extracted_features:
+
+            return np.empty((len(dataframe), 0))
+
+        return np.column_stack(extracted_features)
+
+
+# =========================================================
+# TEXT NORMALIZER
+# =========================================================
+
+class TextNormalizer(BaseEstimator, TransformerMixin):
+
+    def fit(self, X, y=None):
+        return self
+
+    def transform(self, X):
+
+        dataframe = pd.DataFrame(X)
+
+        text = dataframe.iloc[:, 0]
+
+        return (
+            text.fillna("")
+            .astype(str)
+            .to_numpy()
+        )
+
+# =========================================================
+# BOOLEAN TO NUMERIC CONVERTER
+# =========================================================
+
+class BooleanToNumericTransformer(BaseEstimator, TransformerMixin):
+
+    def fit(self, X, y=None):
+        return self
+
+    def transform(self, X):
+
+        dataframe = pd.DataFrame(X)
+
+        dataframe = dataframe.apply(
+            pd.to_numeric,
+            errors="coerce"
+        )
+
+        return dataframe.to_numpy(
+            dtype=np.float64,
+            na_value=np.nan
+        )
+# =========================================================
 # INTERVENTION ENGINE
 # =========================================================
 
@@ -82,33 +198,54 @@ class InterventionEngine:
         test_size=0.2
     ):
 
+        logger.info("=" * 60)
+        logger.info("INITIALIZING INTERVENTION ENGINE")
+        logger.info("=" * 60)
+
         self.df = dataframe.copy()
+
         self.target_column = target_column
         self.task_type = task_type
         self.random_state = random_state
         self.test_size = test_size
 
         if target_column not in self.df.columns:
-            raise ValueError("Target column does not exist.")
 
-        # Remove records with missing target values.
+            raise ValueError(
+                "Target column does not exist."
+            )
+
         self.df = self.df.dropna(
             subset=[target_column]
         ).copy()
 
         if self.df.empty:
-            raise ValueError("No usable rows remain.")
+
+            raise ValueError(
+                "No usable rows remain."
+            )
 
         if self.task_type == "auto":
+
             self.task_type = self.detect_task_type()
 
         if self.task_type not in [
             "classification",
             "regression"
         ]:
-            raise ValueError("Invalid task type.")
 
-        # Create ONE shared train/test split.
+            raise ValueError(
+                "Invalid task type."
+            )
+
+        logger.info("Target: %s", target_column)
+        logger.info("Task: %s", self.task_type)
+        logger.info("Dataset shape: %s", self.df.shape)
+
+        logger.info(
+            "Creating shared train/test split."
+        )
+
         self.splitter = SharedDataSplitter(
             dataframe=self.df,
             target_column=self.target_column,
@@ -119,15 +256,24 @@ class InterventionEngine:
 
         self.shared_split = self.splitter.create_split()
 
-        # Reuse the same partitions for every intervention.
-        self.X_train = self.shared_split["X_train"]
-        self.X_test = self.shared_split["X_test"]
+        self.X_train = self.shared_split["X_train"].copy()
+        self.X_test = self.shared_split["X_test"].copy()
 
-        self.y_train = self.shared_split["y_train"]
-        self.y_test = self.shared_split["y_test"]
+        self.y_train = self.shared_split["y_train"].copy()
+        self.y_test = self.shared_split["y_test"].copy()
+
+        logger.info(
+            "Shared split created. Training rows: %s | Testing rows: %s",
+            len(self.X_train),
+            len(self.X_test)
+        )
+
+        logger.info(
+            "Intervention engine initialized successfully."
+        )
 
     # =====================================================
-    # TASK DETECTION
+    # 1. TASK DETECTION
     # =====================================================
 
     def detect_task_type(self):
@@ -135,16 +281,18 @@ class InterventionEngine:
         target = self.df[self.target_column]
 
         if (
-            target.dtype == "object"
-            or target.dtype == "bool"
+            pd.api.types.is_object_dtype(target)
+            or pd.api.types.is_string_dtype(target)
+            or pd.api.types.is_bool_dtype(target)
             or target.nunique() <= 20
         ):
+
             return "classification"
 
         return "regression"
 
     # =====================================================
-    # MODEL CREATION
+    # 2. MODEL CREATION
     # =====================================================
 
     def get_model(self):
@@ -163,7 +311,196 @@ class InterventionEngine:
         )
 
     # =====================================================
-    # CROSS-VALIDATION CONFIGURATION
+    # 3. AUTOMATIC FEATURE TYPE DETECTION
+    # =====================================================
+
+    def detect_feature_types(self, X):
+
+        numeric = []
+        categorical = []
+        boolean = []
+        datetime = []
+        text = []
+        identifier = []
+
+        for column in X.columns:
+
+            series = X[column]
+
+            name = str(column).lower()
+
+            # -----------------------------------------
+            # IDENTIFIER DETECTION
+            # -----------------------------------------
+
+            id_keywords = [
+                "id",
+                "uuid",
+                "identifier",
+                "record_number",
+                "serial_number"
+            ]
+
+            name_is_identifier = (
+                name in id_keywords
+                or name.endswith("_id")
+                or name.startswith("id_")
+            )
+
+            unique_ratio = (
+                series.nunique(dropna=True)
+                / max(series.notna().sum(), 1)
+            )
+
+            looks_like_identifier = (
+                name_is_identifier
+                or (
+                    unique_ratio >= 0.98
+                    and len(series) >= 50
+                    and not pd.api.types.is_datetime64_any_dtype(series)
+                )
+            )
+
+            if looks_like_identifier:
+
+                identifier.append(column)
+
+                continue
+
+            # -----------------------------------------
+            # BOOLEAN
+            # -----------------------------------------
+
+            if pd.api.types.is_bool_dtype(series):
+
+                boolean.append(column)
+
+                continue
+
+            # -----------------------------------------
+            # NUMERIC
+            # -----------------------------------------
+
+            if pd.api.types.is_numeric_dtype(series):
+
+                numeric.append(column)
+
+                continue
+
+            # -----------------------------------------
+            # DATETIME
+            # -----------------------------------------
+
+            if pd.api.types.is_datetime64_any_dtype(series):
+
+                datetime.append(column)
+
+                continue
+
+            non_null = series.dropna()
+
+            if non_null.empty:
+
+                categorical.append(column)
+
+                continue
+
+            sample = non_null.astype(str).head(1000)
+
+            name_suggests_date = any(
+                keyword in name
+                for keyword in [
+                    "date",
+                    "time",
+                    "timestamp",
+                    "datetime"
+                ]
+            )
+
+            has_date_pattern = (
+                sample.str.contains(
+                    r"[-/:T]",
+                    regex=True
+                ).mean() >= 0.5
+            )
+
+            has_month_name = (
+                sample.str.contains(
+                    r"[A-Za-z]{3,}",
+                    regex=True
+                ).mean() >= 0.5
+            )
+
+            date_candidate = (
+                name_suggests_date
+                or has_date_pattern
+                or has_month_name
+            )
+
+            if date_candidate:
+
+                parsed = pd.to_datetime(
+                    sample,
+                    errors="coerce",
+                    utc=True
+                )
+
+                if parsed.notna().mean() >= 0.80:
+
+                    datetime.append(column)
+
+                    continue
+
+            # -----------------------------------------
+            # TEXT VS CATEGORICAL
+            # -----------------------------------------
+
+            average_length = sample.str.len().mean()
+
+            unique_values = non_null.nunique()
+
+            if (
+                average_length >= 30
+                or (
+                    average_length >= 15
+                    and unique_values > 20
+                )
+            ):
+
+                text.append(column)
+
+            else:
+
+                categorical.append(column)
+
+        logger.info(
+            "Detected feature types | Numeric: %s | Categorical: %s | Boolean: %s | Datetime: %s | Text: %s | Identifier: %s",
+            len(numeric),
+            len(categorical),
+            len(boolean),
+            len(datetime),
+            len(text),
+            len(identifier)
+        )
+
+        return {
+
+            "numeric": numeric,
+
+            "categorical": categorical,
+
+            "boolean": boolean,
+
+            "datetime": datetime,
+
+            "text": text,
+
+            "identifier": identifier
+
+        }
+
+    # =====================================================
+    # 4. CROSS-VALIDATION CONFIGURATION
     # =====================================================
 
     def get_cv_splitter(self, y):
@@ -175,6 +512,7 @@ class InterventionEngine:
             )
 
             if minimum_class_count < 2:
+
                 raise ValueError(
                     "Each class needs at least two samples "
                     "for cross-validation."
@@ -191,6 +529,7 @@ class InterventionEngine:
         folds = min(5, len(y))
 
         if folds < 2:
+
             raise ValueError(
                 "Insufficient samples for cross-validation."
             )
@@ -204,6 +543,7 @@ class InterventionEngine:
     def get_scoring(self):
 
         if self.task_type == "classification":
+
             return "f1_weighted"
 
         return "neg_root_mean_squared_error"
@@ -211,6 +551,7 @@ class InterventionEngine:
     def convert_cv_score(self, score):
 
         if self.task_type == "regression":
+
             return -score
 
         return score
@@ -228,10 +569,12 @@ class InterventionEngine:
             error_score="raise"
         )
 
-        return self.convert_cv_score(scores.mean())
+        return self.convert_cv_score(
+            scores.mean()
+        )
 
     # =====================================================
-    # PREPROCESSING PIPELINE
+    # 5. UNIVERSAL PREPROCESSING PIPELINE
     # =====================================================
 
     def create_pipeline(
@@ -241,64 +584,121 @@ class InterventionEngine:
         clip_outliers=False
     ):
 
-        numerical_columns = X.select_dtypes(
-            include=np.number
-        ).columns.tolist()
+        logger.info(
+            "Building universal preprocessing pipeline."
+        )
 
-        categorical_columns = X.select_dtypes(
-            exclude=np.number
-        ).columns.tolist()
+        feature_types = self.detect_feature_types(X)
 
         transformers = []
 
-        if numerical_columns:
+        # ---------------------------------------------
+        # NUMERICAL FEATURES
+        # ---------------------------------------------
 
-            numerical_steps = [
+        numeric_columns = feature_types["numeric"]
+
+        if numeric_columns:
+
+            numeric_steps = [
+
                 (
                     "imputer",
                     SimpleImputer(
-                        strategy=imputation_strategy
+                        strategy=imputation_strategy,
+                        keep_empty_features=True
                     )
                 )
+
             ]
 
             if clip_outliers:
 
-                numerical_steps.append(
-                    ("outlier_clipper", IQRClipper())
+                numeric_steps.append(
+                    (
+                        "outlier_clipper",
+                        IQRClipper()
+                    )
                 )
 
-            numerical_steps.append(
-                ("scaler", StandardScaler())
-            )
-
-            numerical_pipeline = Pipeline(
-                numerical_steps
+            numeric_steps.append(
+                (
+                    "scaler",
+                    StandardScaler()
+                )
             )
 
             transformers.append(
                 (
-                    "numerical",
-                    numerical_pipeline,
-                    numerical_columns
+                    "numeric",
+                    Pipeline(numeric_steps),
+                    numeric_columns
                 )
             )
+
+                # ---------------------------------------------
+        # BOOLEAN FEATURES
+        # ---------------------------------------------
+
+        boolean_columns = feature_types["boolean"]
+
+        if boolean_columns:
+
+            boolean_pipeline = Pipeline([
+
+                (
+                    "boolean_converter",
+                    BooleanToNumericTransformer()
+                ),
+
+                (
+                    "imputer",
+                    SimpleImputer(
+                        strategy="most_frequent",
+                        keep_empty_features=True
+                    )
+                ),
+
+                (
+                    "scaler",
+                    StandardScaler()
+                )
+
+            ])
+
+            transformers.append(
+                (
+                    "boolean",
+                    boolean_pipeline,
+                    boolean_columns
+                )
+            )
+        # ---------------------------------------------
+        # CATEGORICAL FEATURES
+        # ---------------------------------------------
+
+        categorical_columns = feature_types["categorical"]
 
         if categorical_columns:
 
             categorical_pipeline = Pipeline([
+
                 (
                     "imputer",
                     SimpleImputer(
-                        strategy="most_frequent"
+                        strategy="constant",
+                        fill_value="__MISSING__",
+                        keep_empty_features=True
                     )
                 ),
+
                 (
                     "encoder",
                     OneHotEncoder(
                         handle_unknown="ignore"
                     )
                 )
+
             ])
 
             transformers.append(
@@ -309,22 +709,116 @@ class InterventionEngine:
                 )
             )
 
+        # ---------------------------------------------
+        # DATETIME FEATURES
+        # ---------------------------------------------
+
+        datetime_columns = feature_types["datetime"]
+
+        if datetime_columns:
+
+            datetime_pipeline = Pipeline([
+
+                (
+                    "extractor",
+                    DateTimeFeatureExtractor()
+                ),
+
+                (
+                    "imputer",
+                    SimpleImputer(
+                        strategy="median",
+                        keep_empty_features=True
+                    )
+                ),
+
+                (
+                    "scaler",
+                    StandardScaler()
+                )
+
+            ])
+
+            transformers.append(
+                (
+                    "datetime",
+                    datetime_pipeline,
+                    datetime_columns
+                )
+            )
+
+        # ---------------------------------------------
+        # TEXT FEATURES
+        # ---------------------------------------------
+
+        text_columns = feature_types["text"]
+
+        for index, column in enumerate(text_columns):
+
+            text_pipeline = Pipeline([
+
+                (
+                    "normalizer",
+                    TextNormalizer()
+                ),
+
+                (
+                    "tfidf",
+                    TfidfVectorizer(
+                        max_features=1000,
+                        ngram_range=(1, 2),
+                        sublinear_tf=True
+                    )
+                )
+
+            ])
+
+            transformers.append(
+                (
+                    f"text_{index}",
+                    text_pipeline,
+                    [column]
+                )
+            )
+
+        # ---------------------------------------------
+        # IDENTIFIER FEATURES
+        # ---------------------------------------------
+
+        if feature_types["identifier"]:
+
+            logger.warning(
+                "Identifier columns excluded: %s",
+                feature_types["identifier"]
+            )
+
         if not transformers:
+
             raise ValueError(
                 "No usable feature columns found."
             )
 
         preprocessor = ColumnTransformer(
-            transformers=transformers
+            transformers=transformers,
+            remainder="drop"
         )
 
         return Pipeline([
-            ("preprocessor", preprocessor),
-            ("model", self.get_model())
+
+            (
+                "preprocessor",
+                preprocessor
+            ),
+
+            (
+                "model",
+                self.get_model()
+            )
+
         ])
 
     # =====================================================
-    # TEST METRICS
+    # 6. TEST METRICS
     # =====================================================
 
     def calculate_metrics(self, y_test, predictions):
@@ -332,6 +826,7 @@ class InterventionEngine:
         if self.task_type == "classification":
 
             return {
+
                 "Test F1": f1_score(
                     y_test,
                     predictions,
@@ -343,9 +838,11 @@ class InterventionEngine:
                     y_test,
                     predictions
                 )
+
             }
 
         return {
+
             "Test RMSE": np.sqrt(
                 mean_squared_error(
                     y_test,
@@ -358,15 +855,18 @@ class InterventionEngine:
                 predictions
             ),
 
-            "Test R2": r2_score(
-                y_test,
-                predictions
+            "Test R2": (
+                r2_score(y_test, predictions)
+                if len(y_test) >= 2
+                else np.nan
             )
+
         }
 
     def get_primary_test_score(self, metrics):
 
         if self.task_type == "classification":
+
             return metrics["Test F1"]
 
         return metrics["Test RMSE"]
@@ -374,15 +874,20 @@ class InterventionEngine:
     def calculate_improvement(self, baseline, treated):
 
         if self.task_type == "classification":
+
             return treated - baseline
 
         return baseline - treated
 
     # =====================================================
-    # MISSING VALUE INTERVENTION
+    # 7. MISSING VALUE INTERVENTION
     # =====================================================
 
     def evaluate_missing_value_interventions(self):
+
+        logger.info(
+            "STARTING MISSING VALUE INTERVENTION"
+        )
 
         X_train = self.X_train
         X_test = self.X_test
@@ -391,6 +896,7 @@ class InterventionEngine:
         y_test = self.y_test
 
         if len(X_train) < 10:
+
             raise ValueError(
                 "Insufficient training samples."
             )
@@ -405,6 +911,11 @@ class InterventionEngine:
 
         for strategy in strategies:
 
+            logger.info(
+                "Evaluating missing-value strategy: %s",
+                strategy
+            )
+
             try:
 
                 pipeline = self.create_pipeline(
@@ -418,9 +929,14 @@ class InterventionEngine:
                     y_train
                 )
 
-                pipeline.fit(X_train, y_train)
+                pipeline.fit(
+                    X_train,
+                    y_train
+                )
 
-                predictions = pipeline.predict(X_test)
+                predictions = pipeline.predict(
+                    X_test
+                )
 
                 metrics = self.calculate_metrics(
                     y_test,
@@ -428,18 +944,38 @@ class InterventionEngine:
                 )
 
                 results.append({
+
                     "Intervention": strategy,
+
                     "CV Score": cv_score,
+
                     **metrics,
+
                     "Status": "Successful"
+
                 })
+
+                logger.info(
+                    "Missing-value strategy %s completed. CV score: %.4f",
+                    strategy,
+                    cv_score
+                )
 
             except Exception as error:
 
+                logger.exception(
+                    "Missing-value strategy %s failed.",
+                    strategy
+                )
+
                 results.append({
+
                     "Intervention": strategy,
+
                     "CV Score": np.nan,
+
                     "Status": f"Failed: {error}"
+
                 })
 
         results_df = pd.DataFrame(results)
@@ -449,6 +985,7 @@ class InterventionEngine:
         ]
 
         if successful.empty:
+
             raise RuntimeError(
                 "All missing-value interventions failed."
             )
@@ -472,6 +1009,7 @@ class InterventionEngine:
         ]
 
         if baseline_rows.empty:
+
             raise RuntimeError(
                 "Baseline median intervention failed."
             )
@@ -485,6 +1023,7 @@ class InterventionEngine:
         )
 
         baseline_test = baseline[metric_name]
+
         selected_test = selected[metric_name]
 
         test_improvement = self.calculate_improvement(
@@ -502,26 +1041,48 @@ class InterventionEngine:
             if baseline_test != 0 else 0
         )
 
+        logger.info(
+            "Selected imputation strategy: %s",
+            selected["Intervention"]
+        )
+
         return {
+
             "task_type": self.task_type,
+
             "results": results_df,
+
             "best_intervention": selected["Intervention"],
+
             "best_cv_score": selected["CV Score"],
+
             "baseline_cv_score": baseline["CV Score"],
+
             "cv_improvement": cv_improvement,
+
             "baseline_test_score": baseline_test,
+
             "selected_test_score": selected_test,
+
             "test_improvement": test_improvement,
+
             "improvement_percentage": improvement_percentage,
+
             "metric_name": metric_name,
+
             "intervention_improved": cv_improvement > 0
+
         }
 
     # =====================================================
-    # OUTLIER INTERVENTION
+    # 8. OUTLIER INTERVENTION
     # =====================================================
 
     def evaluate_outlier_interventions(self):
+
+        logger.info(
+            "STARTING OUTLIER INTERVENTION"
+        )
 
         X_train = self.X_train
         X_test = self.X_test
@@ -534,6 +1095,7 @@ class InterventionEngine:
         ).columns.tolist()
 
         if not numerical_columns:
+
             raise ValueError(
                 "No numerical features available."
             )
@@ -546,6 +1108,11 @@ class InterventionEngine:
         results = []
 
         for name, apply_clipping in strategies:
+
+            logger.info(
+                "Evaluating outlier strategy: %s",
+                name
+            )
 
             try:
 
@@ -561,9 +1128,14 @@ class InterventionEngine:
                     y_train
                 )
 
-                pipeline.fit(X_train, y_train)
+                pipeline.fit(
+                    X_train,
+                    y_train
+                )
 
-                predictions = pipeline.predict(X_test)
+                predictions = pipeline.predict(
+                    X_test
+                )
 
                 metrics = self.calculate_metrics(
                     y_test,
@@ -571,18 +1143,37 @@ class InterventionEngine:
                 )
 
                 results.append({
+
                     "Intervention": name,
+
                     "CV Score": cv_score,
+
                     **metrics,
+
                     "Status": "Successful"
+
                 })
+
+                logger.info(
+                    "Outlier strategy %s completed.",
+                    name
+                )
 
             except Exception as error:
 
+                logger.exception(
+                    "Outlier strategy %s failed.",
+                    name
+                )
+
                 results.append({
+
                     "Intervention": name,
+
                     "CV Score": np.nan,
+
                     "Status": f"Failed: {error}"
+
                 })
 
         results_df = pd.DataFrame(results)
@@ -592,6 +1183,7 @@ class InterventionEngine:
         ]
 
         if len(successful) != 2:
+
             raise RuntimeError(
                 "Could not evaluate both outlier strategies."
             )
@@ -622,27 +1214,45 @@ class InterventionEngine:
             treated_test
         )
 
+        logger.info(
+            "Outlier intervention completed."
+        )
+
         return {
+
             "results": results_df,
+
             "baseline_cv_score": baseline["CV Score"],
+
             "treated_cv_score": treated["CV Score"],
+
             "cv_improvement": cv_improvement,
+
             "baseline_test_score": baseline_test,
+
             "treated_test_score": treated_test,
+
             "test_improvement": test_improvement,
+
             "metric_name": (
                 "Test F1"
                 if self.task_type == "classification"
                 else "Test RMSE"
             ),
+
             "intervention_improved": cv_improvement > 0
+
         }
 
     # =====================================================
-    # DUPLICATE RECORD INTERVENTION
+    # 9. DUPLICATE RECORD INTERVENTION
     # =====================================================
 
     def evaluate_duplicate_intervention(self):
+
+        logger.info(
+            "STARTING DUPLICATE RECORD INTERVENTION"
+        )
 
         X_train = self.X_train
         X_test = self.X_test
@@ -656,7 +1266,6 @@ class InterventionEngine:
 
         original_rows = len(training_data)
 
-        # Remove exact duplicates from training data only.
         cleaned_data = training_data.drop_duplicates()
 
         removed_duplicates = (
@@ -670,12 +1279,11 @@ class InterventionEngine:
         y_clean = cleaned_data[self.target_column]
 
         if len(X_clean) < 2:
+
             raise ValueError(
                 "Not enough training records after duplicate removal."
             )
 
-        # Both models use the same CV fold count.
-        # This avoids a different fold count for the baseline.
         if self.task_type == "classification":
 
             minimum_count = min(
@@ -684,6 +1292,7 @@ class InterventionEngine:
             )
 
             if minimum_count < 2:
+
                 raise ValueError(
                     "Insufficient class samples after duplicate removal."
                 )
@@ -711,6 +1320,7 @@ class InterventionEngine:
             )
 
             if folds < 2:
+
                 raise ValueError(
                     "Insufficient samples for cross-validation."
                 )
@@ -765,9 +1375,15 @@ class InterventionEngine:
             treated_scores.mean()
         )
 
-        baseline_pipeline.fit(X_train, y_train)
+        baseline_pipeline.fit(
+            X_train,
+            y_train
+        )
 
-        treated_pipeline.fit(X_clean, y_clean)
+        treated_pipeline.fit(
+            X_clean,
+            y_clean
+        )
 
         baseline_predictions = baseline_pipeline.predict(
             X_test
@@ -805,30 +1421,52 @@ class InterventionEngine:
             treated_test
         )
 
+        logger.info(
+            "Duplicate intervention completed. Removed rows: %s",
+            removed_duplicates
+        )
+
         return {
+
             "task_type": self.task_type,
+
             "original_training_rows": original_rows,
+
             "cleaned_training_rows": len(cleaned_data),
+
             "removed_duplicates": removed_duplicates,
+
             "baseline_cv_score": baseline_cv_score,
+
             "treated_cv_score": treated_cv_score,
+
             "cv_improvement": cv_improvement,
+
             "baseline_test_score": baseline_test,
+
             "treated_test_score": treated_test,
+
             "test_improvement": test_improvement,
+
             "metric_name": (
                 "Test F1"
                 if self.task_type == "classification"
                 else "Test RMSE"
             ),
+
             "intervention_improved": cv_improvement > 0
+
         }
 
     # =====================================================
-    # CONSTANT FEATURE INTERVENTION
+    # 10. CONSTANT FEATURE INTERVENTION
     # =====================================================
 
     def evaluate_constant_feature_intervention(self):
+
+        logger.info(
+            "STARTING CONSTANT FEATURE INTERVENTION"
+        )
 
         X_train = self.X_train
         X_test = self.X_test
@@ -836,13 +1474,16 @@ class InterventionEngine:
         y_train = self.y_train
         y_test = self.y_test
 
-        # Detect constants using training data only.
         constant_features = [
+
             column
+
             for column in X_train.columns
+
             if X_train[column].nunique(
                 dropna=True
             ) <= 1
+
         ]
 
         X_train_clean = X_train.drop(
@@ -854,6 +1495,7 @@ class InterventionEngine:
         )
 
         if X_train_clean.shape[1] == 0:
+
             raise ValueError(
                 "All features are constant or missing."
             )
@@ -880,7 +1522,10 @@ class InterventionEngine:
             y_train
         )
 
-        baseline_pipeline.fit(X_train, y_train)
+        baseline_pipeline.fit(
+            X_train,
+            y_train
+        )
 
         treated_pipeline.fit(
             X_train_clean,
@@ -923,32 +1568,55 @@ class InterventionEngine:
             treated_cv
         )
 
+        logger.info(
+            "Constant feature intervention completed. Removed: %s",
+            constant_features
+        )
+
         return {
+
             "constant_features": constant_features,
+
             "constant_feature_count": len(constant_features),
+
             "original_feature_count": X_train.shape[1],
+
             "remaining_feature_count": X_train_clean.shape[1],
+
             "baseline_cv_score": baseline_cv,
+
             "treated_cv_score": treated_cv,
+
             "cv_improvement": cv_improvement,
+
             "baseline_test_metrics": baseline_metrics,
+
             "treated_test_metrics": treated_metrics,
+
             "test_improvement": test_improvement,
+
             "metric": (
                 "Test F1"
                 if self.task_type == "classification"
                 else "Test RMSE"
             ),
+
             "intervention_improved": cv_improvement > 0
+
         }
 
     # =====================================================
-    # CLASS IMBALANCE INTERVENTION
+    # 11. CLASS IMBALANCE INTERVENTION
     # =====================================================
 
     def evaluate_class_imbalance_intervention(self):
 
+        logger.info(
+            "STARTING CLASS IMBALANCE INTERVENTION"
+        )
+
         if self.task_type != "classification":
+
             raise ValueError(
                 "Class imbalance intervention requires classification."
             )
@@ -962,6 +1630,7 @@ class InterventionEngine:
         class_counts = y_train.value_counts()
 
         if len(class_counts) < 2:
+
             raise ValueError(
                 "At least two classes are required."
             )
@@ -971,169 +1640,48 @@ class InterventionEngine:
         )
 
         if minimum_class_count < 2:
+
             raise ValueError(
                 "The minority class needs at least two "
                 "training samples for oversampling."
             )
 
-        # Identify numerical and categorical columns.
-        numerical_columns = X_train.select_dtypes(
-            include=np.number
-        ).columns.tolist()
-
-        categorical_columns = X_train.select_dtypes(
-            exclude=np.number
-        ).columns.tolist()
-
-        # First-stage preprocessing:
-        # numerical columns remain numerical;
-        # categorical columns are ordinal encoded.
-        transformers = []
-
-        if numerical_columns:
-
-            numerical_pipeline = Pipeline([
-                (
-                    "imputer",
-                    SimpleImputer(strategy="median")
-                )
-            ])
-
-            transformers.append(
-                (
-                    "numerical",
-                    numerical_pipeline,
-                    numerical_columns
-                )
-            )
-
-        if categorical_columns:
-
-            categorical_pipeline = Pipeline([
-                (
-                    "imputer",
-                    SimpleImputer(strategy="most_frequent")
-                ),
-                (
-                    "encoder",
-                    OrdinalEncoder(
-                        handle_unknown="use_encoded_value",
-                        unknown_value=-1
-                    )
-                )
-            ])
-
-            transformers.append(
-                (
-                    "categorical",
-                    categorical_pipeline,
-                    categorical_columns
-                )
-            )
-
-        if not transformers:
-            raise ValueError(
-                "No usable features available."
-            )
-
-        pre_smote = ColumnTransformer(
-            transformers=transformers,
-            sparse_threshold=0
-        )
-
-        # Determine categorical feature positions
-        # after ColumnTransformer transformation.
-        numerical_count = len(numerical_columns)
-
-        categorical_indices = list(
-            range(
-                numerical_count,
-                numerical_count + len(categorical_columns)
-            )
-        )
-
-        # Second-stage preprocessing:
-        # one-hot encode categorical values after resampling.
-        post_transformers = []
-
-        if numerical_columns:
-
-            numerical_indices = list(
-                range(numerical_count)
-            )
-
-            post_transformers.append(
-                (
-                    "numerical",
-                    StandardScaler(),
-                    numerical_indices
-                )
-            )
-
-        if categorical_indices:
-
-            post_transformers.append(
-                (
-                    "categorical",
-                    OneHotEncoder(
-                        handle_unknown="ignore"
-                    ),
-                    categorical_indices
-                )
-            )
-
-        post_smote = ColumnTransformer(
-            transformers=post_transformers
-        )
-
-        # Choose an appropriate resampling strategy.
-        if categorical_indices and numerical_columns:
-
-            sampler = SMOTENC(
-                categorical_features=categorical_indices,
-                random_state=self.random_state,
-                k_neighbors=min(
-                    5,
-                    minimum_class_count - 1
-                )
-            )
-
-            sampler_name = "SMOTENC"
-
-        elif numerical_columns:
-
-            sampler = SMOTE(
-                random_state=self.random_state,
-                k_neighbors=min(
-                    5,
-                    minimum_class_count - 1
-                )
-            )
-
-            sampler_name = "SMOTE"
-
-        else:
-
-            # SMOTENC requires at least one continuous feature.
-            # For categorical-only datasets, random oversampling
-            # avoids creating invalid synthetic category values.
-            sampler = RandomOverSampler(
-                random_state=self.random_state
-            )
-
-            sampler_name = "Random Oversampling"
-
-        smote_pipeline = ImbPipeline([
-            ("pre_smote", pre_smote),
-            ("sampler", sampler),
-            ("post_smote", post_smote),
-            ("model", self.get_model())
-        ])
-
-        # Baseline: no resampling.
+        # Baseline pipeline.
         baseline_pipeline = self.create_pipeline(
             X_train,
             imputation_strategy="median"
+        )
+
+        # Resampling is performed after preprocessing and
+        # inside each training fold. The test set is untouched.
+        preprocessor = self.create_pipeline(
+            X_train,
+            imputation_strategy="median"
+        ).named_steps["preprocessor"]
+
+        sampling_pipeline = ImbPipeline([
+
+            (
+                "preprocessor",
+                preprocessor
+            ),
+
+            (
+                "sampler",
+                RandomOverSampler(
+                    random_state=self.random_state
+                )
+            ),
+
+            (
+                "model",
+                self.get_model()
+            )
+
+        ])
+
+        logger.info(
+            "Evaluating baseline classification model."
         )
 
         baseline_cv = self.evaluate_cv(
@@ -1156,45 +1704,50 @@ class InterventionEngine:
             baseline_predictions
         )
 
-        # Treated: oversampling only inside training folds.
-        smote_cv = self.evaluate_cv(
-            smote_pipeline,
+        logger.info(
+            "Evaluating random oversampling."
+        )
+
+        sampling_cv = self.evaluate_cv(
+            sampling_pipeline,
             X_train,
             y_train
         )
 
-        smote_pipeline.fit(
+        sampling_pipeline.fit(
             X_train,
             y_train
         )
 
-        smote_predictions = smote_pipeline.predict(
+        sampling_predictions = sampling_pipeline.predict(
             X_test
         )
 
-        smote_metrics = self.calculate_metrics(
+        sampling_metrics = self.calculate_metrics(
             y_test,
-            smote_predictions
+            sampling_predictions
         )
 
         baseline_test = baseline_metrics["Test F1"]
 
-        smote_test = smote_metrics["Test F1"]
+        sampling_test = sampling_metrics["Test F1"]
 
-        cv_improvement = smote_cv - baseline_cv
+        cv_improvement = sampling_cv - baseline_cv
 
-        test_improvement = smote_test - baseline_test
+        test_improvement = sampling_test - baseline_test
 
-        # Calculate resampled class distribution for reporting.
-        fitted_preprocessor = smote_pipeline.named_steps[
-            "pre_smote"
-        ]
+        # Obtain the training-only resampled distribution.
+        fitted_preprocessor = (
+            sampling_pipeline.named_steps["preprocessor"]
+        )
 
         transformed_training_data = (
             fitted_preprocessor.transform(X_train)
         )
 
-        fitted_sampler = clone(sampler)
+        fitted_sampler = clone(
+            sampling_pipeline.named_steps["sampler"]
+        )
 
         _, resampled_y = fitted_sampler.fit_resample(
             transformed_training_data,
@@ -1207,7 +1760,19 @@ class InterventionEngine:
             .to_dict()
         )
 
+        selected_method = (
+            "Random Oversampling"
+            if cv_improvement > 0
+            else "Baseline"
+        )
+
+        logger.info(
+            "Class imbalance intervention completed. Selected: %s",
+            selected_method
+        )
+
         return {
+
             "original_class_distribution": (
                 y_train.value_counts().to_dict()
             ),
@@ -1217,24 +1782,25 @@ class InterventionEngine:
             ),
 
             "baseline_cv_score": baseline_cv,
-            "smote_cv_score": smote_cv,
+
+            "smote_cv_score": sampling_cv,
+
             "cv_improvement": cv_improvement,
 
             "baseline_test_metrics": baseline_metrics,
-            "smote_test_metrics": smote_metrics,
+
+            "smote_test_metrics": sampling_metrics,
 
             "test_improvement": test_improvement,
 
             "intervention_improved": cv_improvement > 0,
 
-            "selected_method": (
-                sampler_name
-                if cv_improvement > 0
-                else "Baseline"
-            )
+            "selected_method": selected_method
+
         }
+
     # =====================================================
-    # CV-ONLY INTERVENTION CONFIGURATION
+    # 12. CV-ONLY INTERVENTION CONFIGURATION
     # =====================================================
 
     def select_intervention_config(self):
@@ -1246,17 +1812,29 @@ class InterventionEngine:
         The test set is never accessed by this method.
         """
 
+        logger.info("=" * 60)
+        logger.info("STARTING CV-ONLY INTERVENTION SELECTION")
+        logger.info("=" * 60)
+
         X_train = self.X_train.copy()
         y_train = self.y_train.copy()
 
         config = {
+
             "imputation_strategy": "median",
+
             "clip_outliers": False,
+
             "remove_duplicates": False,
+
             "remove_constant_features": False,
+
             "constant_features": [],
+
             "resampling": "none",
+
             "selected_interventions": []
+
         }
 
         baseline_pipeline = self.create_pipeline(
@@ -1272,17 +1850,28 @@ class InterventionEngine:
 
         current_score = baseline_score
 
-        results = []
+        logger.info(
+            "Baseline CV score: %.4f",
+            baseline_score
+        )
 
-        results.append({
-            "Intervention": "Baseline",
-            "CV Score": baseline_score,
-            "Selected": True
-        })
+        results = [
+
+            {
+                "Intervention": "Baseline",
+                "CV Score": baseline_score,
+                "Selected": True
+            }
+
+        ]
 
         # -------------------------------------------------
         # 1. MISSING VALUE STRATEGY
         # -------------------------------------------------
+
+        logger.info(
+            "Evaluating missing-value strategies."
+        )
 
         missing_candidates = [
             "median",
@@ -1308,14 +1897,24 @@ class InterventionEngine:
                 )
 
                 missing_results.append({
+
                     "strategy": strategy,
+
                     "score": score
+
                 })
 
-            except Exception as error:
+                logger.info(
+                    "Imputation %s CV score: %.4f",
+                    strategy,
+                    score
+                )
 
-                print(
-                    f"Missing value strategy {strategy} failed: {error}"
+            except Exception:
+
+                logger.exception(
+                    "Imputation strategy %s failed.",
+                    strategy
                 )
 
         if missing_results:
@@ -1338,28 +1937,42 @@ class InterventionEngine:
                 best_missing["strategy"]
             )
 
-            results.append({
-                "Intervention": "Missing Value: "
-                    + best_missing["strategy"],
-                "CV Score": best_missing["score"],
-                "Selected": True
-            })
-
             current_score = best_missing["score"]
+
+            results.append({
+
+                "Intervention": (
+                    "Missing Value: "
+                    + best_missing["strategy"]
+                ),
+
+                "CV Score": best_missing["score"],
+
+                "Selected": True
+
+            })
 
         # -------------------------------------------------
         # 2. OUTLIER TREATMENT
         # -------------------------------------------------
 
+        logger.info(
+            "Evaluating outlier treatment."
+        )
+
         baseline_outlier_pipeline = self.create_pipeline(
             X_train,
-            imputation_strategy=config["imputation_strategy"],
+            imputation_strategy=config[
+                "imputation_strategy"
+            ],
             clip_outliers=False
         )
 
         clipped_pipeline = self.create_pipeline(
             X_train,
-            imputation_strategy=config["imputation_strategy"],
+            imputation_strategy=config[
+                "imputation_strategy"
+            ],
             clip_outliers=True
         )
 
@@ -1395,15 +2008,25 @@ class InterventionEngine:
                 "IQR Outlier Clipping"
             )
 
+            current_score = clipped_score
+
         results.append({
+
             "Intervention": "IQR Outlier Clipping",
+
             "CV Score": clipped_score,
+
             "Selected": outlier_improved
+
         })
 
         # -------------------------------------------------
         # 3. DUPLICATE REMOVAL
         # -------------------------------------------------
+
+        logger.info(
+            "Evaluating duplicate removal."
+        )
 
         training_data = X_train.copy()
 
@@ -1422,6 +2045,7 @@ class InterventionEngine:
         )
 
         duplicate_selected = False
+
         duplicate_score = current_score
 
         if duplicate_count > 0 and len(X_clean) >= 2:
@@ -1454,10 +2078,10 @@ class InterventionEngine:
                         duplicate_score < current_score
                     )
 
-            except Exception as error:
+            except Exception:
 
-                print(
-                    f"Duplicate intervention failed: {error}"
+                logger.exception(
+                    "Duplicate intervention evaluation failed."
                 )
 
         if duplicate_selected:
@@ -1471,25 +2095,39 @@ class InterventionEngine:
             current_score = duplicate_score
 
         results.append({
+
             "Intervention": "Duplicate Removal",
+
             "CV Score": duplicate_score,
+
             "Selected": duplicate_selected,
+
             "Removed Rows": duplicate_count
+
         })
 
         # -------------------------------------------------
         # 4. CONSTANT FEATURE REMOVAL
         # -------------------------------------------------
 
+        logger.info(
+            "Evaluating constant feature removal."
+        )
+
         constant_features = [
+
             column
+
             for column in X_train.columns
+
             if X_train[column].nunique(
                 dropna=True
             ) <= 1
+
         ]
 
         constant_selected = False
+
         constant_score = current_score
 
         if constant_features:
@@ -1528,10 +2166,10 @@ class InterventionEngine:
                             constant_score < current_score
                         )
 
-                except Exception as error:
+                except Exception:
 
-                    print(
-                        f"Constant feature intervention failed: {error}"
+                    logger.exception(
+                        "Constant feature evaluation failed."
                     )
 
         if constant_selected:
@@ -1547,17 +2185,27 @@ class InterventionEngine:
             current_score = constant_score
 
         results.append({
+
             "Intervention": "Constant Feature Removal",
+
             "CV Score": constant_score,
+
             "Selected": constant_selected,
+
             "Features": constant_features
+
         })
 
         # -------------------------------------------------
         # 5. CLASS IMBALANCE HANDLING
         # -------------------------------------------------
 
+        logger.info(
+            "Evaluating class imbalance handling."
+        )
+
         imbalance_selected = False
+
         imbalance_score = current_score
 
         if self.task_type == "classification":
@@ -1574,13 +2222,16 @@ class InterventionEngine:
 
                     X_for_imbalance = X_train.copy()
 
+                    y_for_imbalance = y_train.copy()
+
                     if config["remove_duplicates"]:
+
                         X_for_imbalance = X_clean.copy()
+
                         y_for_imbalance = y_clean.copy()
-                    else:
-                        y_for_imbalance = y_train.copy()
 
                     if config["remove_constant_features"]:
+
                         X_for_imbalance = (
                             X_for_imbalance.drop(
                                 columns=config[
@@ -1595,24 +2246,27 @@ class InterventionEngine:
                             "imputation_strategy"
                         ],
                         clip_outliers=config["clip_outliers"]
-                    )
-
-                    preprocessing = preprocessor.named_steps[
-                        "preprocessor"
-                    ]
-
-                    from imblearn.pipeline import Pipeline as ImbPipeline
-                    from imblearn.over_sampling import RandomOverSampler
+                    ).named_steps["preprocessor"]
 
                     sampling_pipeline = ImbPipeline([
-                        ("preprocessor", preprocessing),
+
+                        (
+                            "preprocessor",
+                            preprocessor
+                        ),
+
                         (
                             "sampler",
                             RandomOverSampler(
                                 random_state=self.random_state
                             )
                         ),
-                        ("model", self.get_model())
+
+                        (
+                            "model",
+                            self.get_model()
+                        )
+
                     ])
 
                     imbalance_score = self.evaluate_cv(
@@ -1625,10 +2279,10 @@ class InterventionEngine:
                         imbalance_score > current_score
                     )
 
-                except Exception as error:
+                except Exception:
 
-                    print(
-                        f"Class imbalance intervention failed: {error}"
+                    logger.exception(
+                        "Class imbalance evaluation failed."
                     )
 
             if imbalance_selected:
@@ -1642,9 +2296,13 @@ class InterventionEngine:
                 current_score = imbalance_score
 
             results.append({
+
                 "Intervention": "Class Imbalance Handling",
+
                 "CV Score": imbalance_score,
+
                 "Selected": imbalance_selected
+
             })
 
         # -------------------------------------------------
@@ -1656,9 +2314,13 @@ class InterventionEngine:
         config["final_cv_score"] = current_score
 
         config["cv_improvement"] = (
+
             current_score - baseline_score
+
             if self.task_type == "classification"
+
             else baseline_score - current_score
+
         )
 
         config["task_type"] = self.task_type
@@ -1668,5 +2330,33 @@ class InterventionEngine:
         config["evaluation_results"] = pd.DataFrame(
             results
         )
+
+        logger.info("=" * 60)
+
+        logger.info(
+            "INTERVENTION SELECTION COMPLETED"
+        )
+
+        logger.info(
+            "Selected interventions: %s",
+            config["selected_interventions"]
+        )
+
+        logger.info(
+            "Baseline CV score: %.4f",
+            baseline_score
+        )
+
+        logger.info(
+            "Final CV score: %.4f",
+            current_score
+        )
+
+        logger.info(
+            "CV improvement: %.4f",
+            config["cv_improvement"]
+        )
+
+        logger.info("=" * 60)
 
         return config

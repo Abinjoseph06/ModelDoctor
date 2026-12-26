@@ -1,3 +1,7 @@
+
+import logging
+import warnings
+
 import optuna
 import pandas as pd
 import numpy as np
@@ -7,6 +11,7 @@ from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import Pipeline
 from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.model_selection import cross_val_score, StratifiedKFold, KFold
 
 from sklearn.metrics import (
@@ -45,6 +50,59 @@ from imblearn.over_sampling import RandomOverSampler
 from src.optimization.data_splitter import SharedDataSplitter
 
 
+logger = logging.getLogger("ModelDoctor")
+
+
+# =========================================================
+# BOOLEAN CONVERTER
+# =========================================================
+
+class BooleanToInteger(BaseEstimator, TransformerMixin):
+
+    """
+    Converts Boolean values into numerical 0 and 1.
+
+    Handles:
+    - True / False
+    - NumPy Boolean values
+    - Pandas nullable Boolean values
+    - Missing Boolean values
+    """
+
+    def fit(self, X, y=None):
+
+        return self
+
+    def transform(self, X):
+
+        X = np.asarray(X)
+
+        result = np.zeros(
+            X.shape,
+            dtype=np.float64
+        )
+
+        for row in range(X.shape[0]):
+
+            for col in range(X.shape[1]):
+
+                value = X[row, col]
+
+                if pd.isna(value):
+
+                    result[row, col] = np.nan
+
+                elif isinstance(value, (bool, np.bool_)):
+
+                    result[row, col] = int(value)
+
+                else:
+
+                    result[row, col] = float(value)
+
+        return result
+
+
 # =========================================================
 # IQR OUTLIER CLIPPER
 # =========================================================
@@ -52,31 +110,161 @@ from src.optimization.data_splitter import SharedDataSplitter
 class IQRClipper(BaseEstimator, TransformerMixin):
 
     def __init__(self, factor=1.5):
+
         self.factor = factor
 
     def fit(self, X, y=None):
 
-        X = np.asarray(X, dtype=float)
+        X = np.asarray(
+            X,
+            dtype=float
+        )
 
-        self.q1_ = np.nanpercentile(X, 25, axis=0)
-        self.q3_ = np.nanpercentile(X, 75, axis=0)
+        with warnings.catch_warnings():
+
+            warnings.simplefilter(
+                "ignore",
+                RuntimeWarning
+            )
+
+            self.q1_ = np.nanpercentile(
+                X,
+                25,
+                axis=0
+            )
+
+            self.q3_ = np.nanpercentile(
+                X,
+                75,
+                axis=0
+            )
+
+        self.q1_ = np.nan_to_num(
+            self.q1_,
+            nan=0.0
+        )
+
+        self.q3_ = np.nan_to_num(
+            self.q3_,
+            nan=0.0
+        )
 
         iqr = self.q3_ - self.q1_
 
         self.lower_ = self.q1_ - self.factor * iqr
+
         self.upper_ = self.q3_ + self.factor * iqr
 
         return self
 
     def transform(self, X):
 
-        X = np.asarray(X, dtype=float)
+        X = np.asarray(
+            X,
+            dtype=float
+        )
+
+        X = np.nan_to_num(
+            X,
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0
+        )
 
         return np.clip(
             X,
             self.lower_,
             self.upper_
         )
+
+
+# =========================================================
+# DATETIME FEATURE EXTRACTOR
+# =========================================================
+
+class DateTimeFeatureExtractor(
+    BaseEstimator,
+    TransformerMixin
+):
+
+    def fit(self, X, y=None):
+
+        X = pd.DataFrame(X).copy()
+
+        self.n_features_in_ = X.shape[1]
+
+        return self
+
+    def transform(self, X):
+
+        X = pd.DataFrame(X).copy()
+
+        output = []
+
+        for column in X.columns:
+
+            values = pd.to_datetime(
+                X[column],
+                errors="coerce",
+                utc=True
+            )
+
+            features = pd.DataFrame({
+
+                "year": values.dt.year,
+
+                "month": values.dt.month,
+
+                "day": values.dt.day,
+
+                "dayofweek": values.dt.dayofweek,
+
+                "hour": values.dt.hour,
+
+                "minute": values.dt.minute,
+
+                "second": values.dt.second
+
+            })
+
+            output.append(
+                features.to_numpy(
+                    dtype=float
+                )
+            )
+
+        if not output:
+
+            return np.empty(
+                (len(X), 0),
+                dtype=float
+            )
+
+        return np.hstack(output)
+
+
+# =========================================================
+# TEXT COLUMN FLATTENER
+# =========================================================
+
+class TextColumnFlattener(
+    BaseEstimator,
+    TransformerMixin
+):
+
+    def fit(self, X, y=None):
+
+        return self
+
+    def transform(self, X):
+
+        X = pd.DataFrame(X)
+
+        values = X.iloc[:, 0]
+
+        values = values.fillna("").astype(str)
+
+        return values.to_numpy()
 
 
 # =========================================================
@@ -96,33 +284,47 @@ class OptimizationEngine:
         intervention_config=None
     ):
 
+        logger.info(
+            "Initializing Optimization Engine."
+        )
+
         self.dataframe = dataframe.copy()
+
         self.target_column = target_column
+
         self.task_type = task_type.lower()
 
         self.n_trials = n_trials
+
         self.random_state = random_state
 
-        self.intervention_config = intervention_config or {}
+        self.intervention_config = (
+            intervention_config or {}
+        )
 
         # -------------------------------------------------
         # VALIDATE DATASET
         # -------------------------------------------------
 
         if target_column not in self.dataframe.columns:
+
             raise ValueError(
                 f"Target column '{target_column}' not found."
             )
 
-        if self.task_type not in ["classification", "regression"]:
+        if self.task_type not in [
+            "classification",
+            "regression"
+        ]:
+
             raise ValueError(
                 "task_type must be classification or regression."
             )
 
         if self.dataframe[target_column].isnull().any():
+
             raise ValueError(
-                "Target column contains missing values. "
-                "Please handle them before optimization."
+                "Target column contains missing values."
             )
 
         # -------------------------------------------------
@@ -135,18 +337,30 @@ class OptimizationEngine:
 
             if isinstance(shared_split, dict):
 
-                 self.X_train = shared_split["X_train"].copy()
-                 self.X_test = shared_split["X_test"].copy()
+                self.X_train = shared_split[
+                    "X_train"
+                ].copy()
 
-                 self.y_train = shared_split["y_train"].copy()
-                 self.y_test = shared_split["y_test"].copy()
+                self.X_test = shared_split[
+                    "X_test"
+                ].copy()
+
+                self.y_train = shared_split[
+                    "y_train"
+                ].copy()
+
+                self.y_test = shared_split[
+                    "y_test"
+                ].copy()
 
             else:
 
                 self.X_train = shared_split.X_train.copy()
+
                 self.X_test = shared_split.X_test.copy()
 
                 self.y_train = shared_split.y_train.copy()
+
                 self.y_test = shared_split.y_test.copy()
 
         else:
@@ -159,29 +373,41 @@ class OptimizationEngine:
             )
 
             self.X_train = self.shared_split.X_train.copy()
+
             self.X_test = self.shared_split.X_test.copy()
 
             self.y_train = self.shared_split.y_train.copy()
+
             self.y_test = self.shared_split.y_test.copy()
+
+        logger.info(
+            "Training rows: %d | Testing rows: %d",
+            len(self.X_train),
+            len(self.X_test)
+        )
 
         # -------------------------------------------------
         # VALIDATE TARGET
         # -------------------------------------------------
 
         if self.y_train.nunique() < 2:
+
             raise ValueError(
                 "Training target must contain at least two unique values."
             )
 
         if self.task_type == "regression":
 
-            if not pd.api.types.is_numeric_dtype(self.y_train):
+            if not pd.api.types.is_numeric_dtype(
+                self.y_train
+            ):
+
                 raise ValueError(
                     "Regression requires a numeric target column."
                 )
 
         # -------------------------------------------------
-        # APPLY TRAINING INTERVENTIONS
+        # APPLY INTERVENTIONS
         # -------------------------------------------------
 
         self._apply_interventions()
@@ -190,17 +416,7 @@ class OptimizationEngine:
         # DETECT FEATURE TYPES
         # -------------------------------------------------
 
-        self.numeric_features = (
-            self.X_train
-            .select_dtypes(include=np.number)
-            .columns.tolist()
-        )
-
-        self.categorical_features = (
-            self.X_train
-            .select_dtypes(exclude=np.number)
-            .columns.tolist()
-        )
+        self._detect_feature_types()
 
         # -------------------------------------------------
         # BUILD PREPROCESSOR
@@ -209,7 +425,7 @@ class OptimizationEngine:
         self.preprocessor = self._build_preprocessor()
 
         # -------------------------------------------------
-        # CROSS VALIDATION CONFIGURATION
+        # CROSS VALIDATION
         # -------------------------------------------------
 
         if self.task_type == "classification":
@@ -222,9 +438,9 @@ class OptimizationEngine:
             )
 
             if self.n_splits < 2:
+
                 raise ValueError(
-                    "Not enough samples in the smallest class "
-                    "for cross-validation."
+                    "Not enough samples for classification cross-validation."
                 )
 
             self.cv = StratifiedKFold(
@@ -243,8 +459,9 @@ class OptimizationEngine:
             )
 
             if self.n_splits < 2:
+
                 raise ValueError(
-                    "Not enough training samples for cross-validation."
+                    "Not enough samples for regression cross-validation."
                 )
 
             self.cv = KFold(
@@ -256,7 +473,7 @@ class OptimizationEngine:
             self.scoring = "neg_root_mean_squared_error"
 
         # -------------------------------------------------
-        # IMBALANCE CONFIGURATION
+        # OVERSAMPLING
         # -------------------------------------------------
 
         self.use_oversampling = (
@@ -267,13 +484,32 @@ class OptimizationEngine:
             )
         )
 
-        # Maximum safe KNN neighbors based on the
-        # smallest training fold.
+        self.applied_interventions["Oversampling"] = (
+            self.use_oversampling
+        )
+
         self.max_neighbors = max(
             1,
             len(self.X_train) - int(
-                np.ceil(len(self.X_train) / self.n_splits)
+                np.ceil(
+                    len(self.X_train) / self.n_splits
+                )
             )
+        )
+
+        logger.info(
+            "Feature detection completed | Numeric: %d | "
+            "Categorical: %d | Boolean: %d | "
+            "Datetime: %d | Text: %d",
+            len(self.numeric_features),
+            len(self.categorical_features),
+            len(self.boolean_features),
+            len(self.datetime_features),
+            len(self.text_features)
+        )
+
+        logger.info(
+            "Optimization Engine initialized successfully."
         )
 
     # =====================================================
@@ -282,33 +518,53 @@ class OptimizationEngine:
 
     def _apply_interventions(self):
 
-        # Remove duplicate records from training data only.
+        logger.info(
+            "Applying training interventions."
+        )
+
         if self.intervention_config.get(
             "remove_duplicates",
             False
         ):
 
+            original_rows = len(self.X_train)
+
             combined = self.X_train.copy()
+
             combined[self.target_column] = self.y_train
 
             combined = combined.drop_duplicates()
 
-            self.y_train = combined[self.target_column]
+            self.y_train = combined[
+                self.target_column
+            ]
 
             self.X_train = combined.drop(
                 columns=[self.target_column]
             )
 
-        # Remove constant features using training data only.
+            logger.info(
+                "Duplicates removed: %d",
+                original_rows - len(self.X_train)
+            )
+
+        constant_columns = []
+
         if self.intervention_config.get(
             "remove_constant_features",
             False
         ):
 
             constant_columns = [
+
                 column
+
                 for column in self.X_train.columns
-                if self.X_train[column].nunique(dropna=False) <= 1
+
+                if self.X_train[column].nunique(
+                    dropna=False
+                ) <= 1
+
             ]
 
             self.X_train = self.X_train.drop(
@@ -322,18 +578,131 @@ class OptimizationEngine:
             )
 
         self.applied_interventions = {
+
             "Duplicate Removal": self.intervention_config.get(
                 "remove_duplicates",
                 False
             ),
+
             "Constant Feature Removal": self.intervention_config.get(
                 "remove_constant_features",
                 False
             ),
-            "Oversampling": self.use_oversampling
-            if hasattr(self, "use_oversampling")
-            else False
+
+            "Oversampling": False
+
         }
+
+    # =====================================================
+    # DETECT FEATURE TYPES
+    # =====================================================
+
+    def _detect_feature_types(self):
+
+        self.numeric_features = []
+
+        self.categorical_features = []
+
+        self.boolean_features = []
+
+        self.datetime_features = []
+
+        self.text_features = []
+
+        for column in self.X_train.columns:
+
+            series = self.X_train[column]
+
+            dtype = series.dtype
+
+            # ---------------------------------------------
+            # BOOLEAN
+            # ---------------------------------------------
+
+            if pd.api.types.is_bool_dtype(dtype):
+
+                self.boolean_features.append(column)
+
+                continue
+
+            # ---------------------------------------------
+            # DATETIME
+            # ---------------------------------------------
+
+            if pd.api.types.is_datetime64_any_dtype(dtype):
+
+                self.datetime_features.append(column)
+
+                continue
+
+            # ---------------------------------------------
+            # NUMERIC
+            # ---------------------------------------------
+
+            if pd.api.types.is_numeric_dtype(dtype):
+
+                self.numeric_features.append(column)
+
+                continue
+
+            non_missing = series.dropna()
+
+            # ---------------------------------------------
+            # STRING DATETIME DETECTION
+            # ---------------------------------------------
+
+            if len(non_missing) >= 2:
+
+                sample = non_missing.astype(str).head(100)
+
+                parsed = pd.to_datetime(
+                    sample,
+                    errors="coerce",
+                    utc=True
+                )
+
+                valid_ratio = parsed.notna().mean()
+
+                if valid_ratio >= 0.80:
+
+                    self.datetime_features.append(column)
+
+                    continue
+
+            # ---------------------------------------------
+            # TEXT DETECTION
+            # ---------------------------------------------
+
+            if len(non_missing) > 0:
+
+                string_values = non_missing.astype(str)
+
+                average_length = string_values.str.len().mean()
+
+                unique_count = string_values.nunique()
+
+                unique_ratio = (
+                    unique_count / len(string_values)
+                )
+
+                is_high_cardinality = (
+                    unique_count > 50
+                    and unique_ratio > 0.20
+                )
+
+                is_long_text = average_length > 30
+
+                if is_high_cardinality or is_long_text:
+
+                    self.text_features.append(column)
+
+                    continue
+
+            # ---------------------------------------------
+            # CATEGORICAL
+            # ---------------------------------------------
+
+            self.categorical_features.append(column)
 
     # =====================================================
     # BUILD PREPROCESSOR
@@ -341,58 +710,80 @@ class OptimizationEngine:
 
     def _build_preprocessor(self):
 
-        numeric_steps = [
-            (
-                "imputer",
-                SimpleImputer(strategy="median")
-            )
-        ]
-
-        if self.intervention_config.get(
-            "clip_outliers",
-            False
-        ):
-
-            numeric_steps.append(
-                ("iqr_clipper", IQRClipper())
-            )
-
-        numeric_steps.append(
-            ("scaler", StandardScaler())
-        )
-
-        numeric_pipeline = Pipeline(
-            steps=numeric_steps
-        )
-
-        categorical_pipeline = Pipeline(
-            steps=[
-                (
-                    "imputer",
-                    SimpleImputer(strategy="most_frequent")
-                ),
-                (
-                    "encoder",
-                    OneHotEncoder(
-                        handle_unknown="ignore"
-                    )
-                )
-            ]
-        )
-
         transformers = []
 
+        # -------------------------------------------------
+        # NUMERIC
+        # -------------------------------------------------
+
         if self.numeric_features:
+
+            numeric_steps = [
+
+                (
+                    "imputer",
+                    SimpleImputer(
+                        strategy="median",
+                        keep_empty_features=True
+                    )
+                )
+
+            ]
+
+            if self.intervention_config.get(
+                "clip_outliers",
+                False
+            ):
+
+                numeric_steps.append(
+                    (
+                        "iqr_clipper",
+                        IQRClipper()
+                    )
+                )
+
+            numeric_steps.append(
+                (
+                    "scaler",
+                    StandardScaler()
+                )
+            )
 
             transformers.append(
                 (
                     "numeric",
-                    numeric_pipeline,
+                    Pipeline(numeric_steps),
                     self.numeric_features
                 )
             )
 
+        # -------------------------------------------------
+        # CATEGORICAL
+        # -------------------------------------------------
+
         if self.categorical_features:
+
+            categorical_pipeline = Pipeline(
+                steps=[
+
+                    (
+                        "imputer",
+                        SimpleImputer(
+                            strategy="constant",
+                            fill_value="__MISSING__",
+                            keep_empty_features=True
+                        )
+                    ),
+
+                    (
+                        "encoder",
+                        OneHotEncoder(
+                            handle_unknown="ignore"
+                        )
+                    )
+
+                ]
+            )
 
             transformers.append(
                 (
@@ -402,9 +793,127 @@ class OptimizationEngine:
                 )
             )
 
+        # -------------------------------------------------
+        # BOOLEAN
+        # -------------------------------------------------
+
+        if self.boolean_features:
+
+            boolean_pipeline = Pipeline(
+                steps=[
+
+                    (
+                        "converter",
+                        BooleanToInteger()
+                    ),
+
+                    (
+                        "imputer",
+                        SimpleImputer(
+                            strategy="constant",
+                            fill_value=0,
+                            keep_empty_features=True
+                        )
+                    ),
+
+                    (
+                        "scaler",
+                        StandardScaler()
+                    )
+
+                ]
+            )
+
+            transformers.append(
+                (
+                    "boolean",
+                    boolean_pipeline,
+                    self.boolean_features
+                )
+            )
+
+        # -------------------------------------------------
+        # DATETIME
+        # -------------------------------------------------
+
+        if self.datetime_features:
+
+            datetime_pipeline = Pipeline(
+                steps=[
+
+                    (
+                        "extractor",
+                        DateTimeFeatureExtractor()
+                    ),
+
+                    (
+                        "imputer",
+                        SimpleImputer(
+                            strategy="median",
+                            keep_empty_features=True
+                        )
+                    ),
+
+                    (
+                        "scaler",
+                        StandardScaler()
+                    )
+
+                ]
+            )
+
+            transformers.append(
+                (
+                    "datetime",
+                    datetime_pipeline,
+                    self.datetime_features
+                )
+            )
+
+        # -------------------------------------------------
+        # TEXT
+        # -------------------------------------------------
+
+        if self.text_features:
+
+            text_pipeline = Pipeline(
+                steps=[
+
+                    (
+                        "flatten",
+                        TextColumnFlattener()
+                    ),
+
+                    (
+                        "tfidf",
+                        TfidfVectorizer(
+                            max_features=300,
+                            ngram_range=(1, 2),
+                            min_df=1
+                        )
+                    )
+
+                ]
+            )
+
+            transformers.append(
+                (
+                    "text",
+                    text_pipeline,
+                    self.text_features
+                )
+            )
+
+        if not transformers:
+
+            raise ValueError(
+                "No usable feature columns were found."
+            )
+
         return ColumnTransformer(
             transformers=transformers,
-            remainder="drop"
+            remainder="drop",
+            sparse_threshold=0.3
         )
 
     # =====================================================
@@ -412,13 +921,12 @@ class OptimizationEngine:
     # =====================================================
 
     def _build_model(self, model_name, trial=None):
-        # Normalize model names for regression
+
         if self.task_type == "regression":
+
             if model_name == "Random Forest":
-                 model_name = "Random Forest Regressor"
-        # -------------------------------------------------
-        # CLASSIFICATION MODELS
-        # -------------------------------------------------
+
+                model_name = "Random Forest Regressor"
 
         if self.task_type == "classification":
 
@@ -426,10 +934,7 @@ class OptimizationEngine:
 
                 C = (
                     trial.suggest_float(
-                        "C",
-                        0.001,
-                        100,
-                        log=True
+                        "C", 0.001, 100, log=True
                     )
                     if trial else 1.0
                 )
@@ -447,27 +952,21 @@ class OptimizationEngine:
 
                 max_depth = (
                     trial.suggest_int(
-                        "max_depth",
-                        2,
-                        30
+                        "max_depth", 2, 30
                     )
                     if trial else None
                 )
 
                 min_samples_split = (
                     trial.suggest_int(
-                        "min_samples_split",
-                        2,
-                        20
+                        "min_samples_split", 2, 20
                     )
                     if trial else 2
                 )
 
                 min_samples_leaf = (
                     trial.suggest_int(
-                        "min_samples_leaf",
-                        1,
-                        10
+                        "min_samples_leaf", 1, 10
                     )
                     if trial else 1
                 )
@@ -483,36 +982,28 @@ class OptimizationEngine:
 
                 n_estimators = (
                     trial.suggest_int(
-                        "n_estimators",
-                        50,
-                        400
+                        "n_estimators", 50, 400
                     )
                     if trial else 100
                 )
 
                 max_depth = (
                     trial.suggest_int(
-                        "max_depth",
-                        3,
-                        30
+                        "max_depth", 3, 30
                     )
                     if trial else None
                 )
 
                 min_samples_split = (
                     trial.suggest_int(
-                        "min_samples_split",
-                        2,
-                        20
+                        "min_samples_split", 2, 20
                     )
                     if trial else 2
                 )
 
                 min_samples_leaf = (
                     trial.suggest_int(
-                        "min_samples_leaf",
-                        1,
-                        10
+                        "min_samples_leaf", 1, 10
                     )
                     if trial else 1
                 )
@@ -534,26 +1025,21 @@ class OptimizationEngine:
 
                 C = (
                     trial.suggest_float(
-                        "C",
-                        0.001,
-                        100,
-                        log=True
+                        "C", 0.001, 100, log=True
                     )
                     if trial else 1.0
                 )
 
                 kernel = (
                     trial.suggest_categorical(
-                        "kernel",
-                        ["linear", "rbf"]
+                        "kernel", ["linear", "rbf"]
                     )
                     if trial else "rbf"
                 )
 
                 gamma = (
                     trial.suggest_categorical(
-                        "gamma",
-                        ["scale", "auto"]
+                        "gamma", ["scale", "auto"]
                     )
                     if trial else "scale"
                 )
@@ -591,11 +1077,7 @@ class OptimizationEngine:
                 )
 
                 p = (
-                    trial.suggest_int(
-                        "p",
-                        1,
-                        2
-                    )
+                    trial.suggest_int("p", 1, 2)
                     if trial else 2
                 )
 
@@ -604,10 +1086,6 @@ class OptimizationEngine:
                     weights=weights,
                     p=p
                 )
-
-        # -------------------------------------------------
-        # REGRESSION MODELS
-        # -------------------------------------------------
 
         else:
 
@@ -619,26 +1097,18 @@ class OptimizationEngine:
 
                 alpha = (
                     trial.suggest_float(
-                        "alpha",
-                        0.0001,
-                        100,
-                        log=True
+                        "alpha", 0.0001, 100, log=True
                     )
                     if trial else 1.0
                 )
 
-                return Ridge(
-                    alpha=alpha
-                )
+                return Ridge(alpha=alpha)
 
             elif model_name == "Lasso Regression":
 
                 alpha = (
                     trial.suggest_float(
-                        "alpha",
-                        0.0001,
-                        10,
-                        log=True
+                        "alpha", 0.0001, 10, log=True
                     )
                     if trial else 1.0
                 )
@@ -652,27 +1122,21 @@ class OptimizationEngine:
 
                 max_depth = (
                     trial.suggest_int(
-                        "max_depth",
-                        2,
-                        30
+                        "max_depth", 2, 30
                     )
                     if trial else None
                 )
 
                 min_samples_split = (
                     trial.suggest_int(
-                        "min_samples_split",
-                        2,
-                        20
+                        "min_samples_split", 2, 20
                     )
                     if trial else 2
                 )
 
                 min_samples_leaf = (
                     trial.suggest_int(
-                        "min_samples_leaf",
-                        1,
-                        10
+                        "min_samples_leaf", 1, 10
                     )
                     if trial else 1
                 )
@@ -688,36 +1152,28 @@ class OptimizationEngine:
 
                 n_estimators = (
                     trial.suggest_int(
-                        "n_estimators",
-                        50,
-                        400
+                        "n_estimators", 50, 400
                     )
                     if trial else 100
                 )
 
                 max_depth = (
                     trial.suggest_int(
-                        "max_depth",
-                        3,
-                        30
+                        "max_depth", 3, 30
                     )
                     if trial else None
                 )
 
                 min_samples_split = (
                     trial.suggest_int(
-                        "min_samples_split",
-                        2,
-                        20
+                        "min_samples_split", 2, 20
                     )
                     if trial else 2
                 )
 
                 min_samples_leaf = (
                     trial.suggest_int(
-                        "min_samples_leaf",
-                        1,
-                        10
+                        "min_samples_leaf", 1, 10
                     )
                     if trial else 1
                 )
@@ -735,35 +1191,28 @@ class OptimizationEngine:
 
                 C = (
                     trial.suggest_float(
-                        "C",
-                        0.01,
-                        100,
-                        log=True
+                        "C", 0.01, 100, log=True
                     )
                     if trial else 1.0
                 )
 
                 epsilon = (
                     trial.suggest_float(
-                        "epsilon",
-                        0.01,
-                        1.0
+                        "epsilon", 0.01, 1.0
                     )
                     if trial else 0.1
                 )
 
                 kernel = (
                     trial.suggest_categorical(
-                        "kernel",
-                        ["linear", "rbf"]
+                        "kernel", ["linear", "rbf"]
                     )
                     if trial else "rbf"
                 )
 
                 gamma = (
                     trial.suggest_categorical(
-                        "gamma",
-                        ["scale", "auto"]
+                        "gamma", ["scale", "auto"]
                     )
                     if trial else "scale"
                 )
@@ -781,7 +1230,7 @@ class OptimizationEngine:
         )
 
     # =====================================================
-    # BUILD COMPLETE ML PIPELINE
+    # BUILD PIPELINE
     # =====================================================
 
     def _build_pipeline(self, model_name, trial=None):
@@ -792,7 +1241,12 @@ class OptimizationEngine:
         )
 
         steps = [
-            ("preprocessor", clone(self.preprocessor))
+
+            (
+                "preprocessor",
+                clone(self.preprocessor)
+            )
+
         ]
 
         if self.use_oversampling:
@@ -818,7 +1272,16 @@ class OptimizationEngine:
     # CROSS VALIDATION
     # =====================================================
 
-    def _cross_validate_model(self, model_name, trial=None):
+    def _cross_validate_model(
+        self,
+        model_name,
+        trial=None
+    ):
+
+        logger.info(
+            "Cross-validation started: %s",
+            model_name
+        )
 
         pipeline = self._build_pipeline(
             model_name,
@@ -835,13 +1298,26 @@ class OptimizationEngine:
             error_score="raise"
         )
 
-        return float(np.mean(scores))
+        mean_score = float(
+            np.mean(scores)
+        )
+
+        logger.info(
+            "Cross-validation completed. Score: %.4f",
+            mean_score
+        )
+
+        return mean_score
 
     # =====================================================
-    # EVALUATE MODEL ON TEST DATA
+    # TEST EVALUATION
     # =====================================================
 
-    def _evaluate_model(self, model_name, trial=None):
+    def _evaluate_model(
+        self,
+        model_name,
+        trial=None
+    ):
 
         pipeline = self._build_pipeline(
             model_name,
@@ -860,6 +1336,7 @@ class OptimizationEngine:
         if self.task_type == "classification":
 
             metrics = {
+
                 "Accuracy": accuracy_score(
                     self.y_test,
                     predictions
@@ -885,6 +1362,7 @@ class OptimizationEngine:
                     average="weighted",
                     zero_division=0
                 )
+
             }
 
         else:
@@ -895,6 +1373,7 @@ class OptimizationEngine:
             )
 
             metrics = {
+
                 "MAE": mean_absolute_error(
                     self.y_test,
                     predictions
@@ -906,28 +1385,30 @@ class OptimizationEngine:
                     self.y_test,
                     predictions
                 )
+
             }
 
         return metrics, pipeline
 
     # =====================================================
-    # MAIN OPTIMIZATION METHOD
+    # OPTUNA OPTIMIZATION
     # =====================================================
 
     def optimize(self, model_name):
 
-        print("\n========== MODELDOCTOR OPTIMIZATION ==========")
-
-        print(
-            f"Selected Model: {model_name}"
+        logger.info(
+            "========== MODELDOCTOR OPTIMIZATION STARTED =========="
         )
 
-        print(
-            f"Task Type: {self.task_type}"
+        logger.info(
+            "Model: %s | Task: %s | Trials: %d",
+            model_name,
+            self.task_type,
+            self.n_trials
         )
 
         # -------------------------------------------------
-        # BUILD BASELINE MODEL
+        # BASELINE
         # -------------------------------------------------
 
         baseline_cv_score = self._cross_validate_model(
@@ -938,12 +1419,13 @@ class OptimizationEngine:
             self._evaluate_model(model_name)
         )
 
-        print(
-            f"Baseline CV Score: {baseline_cv_score:.4f}"
+        logger.info(
+            "Baseline CV score: %.4f",
+            baseline_cv_score
         )
 
         # -------------------------------------------------
-        # LINEAR REGRESSION SPECIAL CASE
+        # LINEAR REGRESSION
         # -------------------------------------------------
 
         if (
@@ -951,16 +1433,8 @@ class OptimizationEngine:
             and model_name == "Linear Regression"
         ):
 
-            print(
-                "\nLinear Regression has no meaningful "
-                "hyperparameters to optimize."
-            )
+            return {
 
-            print(
-                "Keeping the original ModelDoctor model."
-            )
-
-            result = {
                 "Model": model_name,
 
                 "Optimization Applicable": False,
@@ -981,8 +1455,7 @@ class OptimizationEngine:
 
                 "Selection Reason": (
                     "Linear Regression has no meaningful "
-                    "hyperparameters for Optuna optimization. "
-                    "The original ModelDoctor model is retained."
+                    "hyperparameters to optimize."
                 ),
 
                 "Selected Test Metrics": baseline_test_metrics,
@@ -996,12 +1469,11 @@ class OptimizationEngine:
                 "Training Rows": len(self.X_train),
 
                 "Testing Rows": len(self.X_test)
+
             }
 
-            return result
-
         # -------------------------------------------------
-        # OPTUNA OBJECTIVE
+        # OBJECTIVE
         # -------------------------------------------------
 
         def objective(trial):
@@ -1012,7 +1484,7 @@ class OptimizationEngine:
             )
 
         # -------------------------------------------------
-        # CREATE OPTUNA STUDY
+        # OPTUNA STUDY
         # -------------------------------------------------
 
         sampler = optuna.samplers.TPESampler(
@@ -1022,6 +1494,10 @@ class OptimizationEngine:
         study = optuna.create_study(
             direction="maximize",
             sampler=sampler
+        )
+
+        logger.info(
+            "Starting Optuna trials."
         )
 
         study.optimize(
@@ -1035,16 +1511,8 @@ class OptimizationEngine:
             study.best_value
         )
 
-        print(
-            f"Optimized CV Score: {optimized_cv_score:.4f}"
-        )
-
-        print(
-            f"Best Parameters: {best_params}"
-        )
-
         # -------------------------------------------------
-        # EVALUATE OPTIMIZED MODEL
+        # OPTIMIZED MODEL
         # -------------------------------------------------
 
         optimized_test_metrics, optimized_pipeline = (
@@ -1055,7 +1523,7 @@ class OptimizationEngine:
         )
 
         # -------------------------------------------------
-        # SELECT BASELINE OR OPTIMIZED MODEL
+        # MODEL SELECTION
         # -------------------------------------------------
 
         if optimized_cv_score > baseline_cv_score:
@@ -1067,8 +1535,8 @@ class OptimizationEngine:
             best_pipeline = optimized_pipeline
 
             selection_reason = (
-                "The optimized model achieved a better "
-                "cross-validation score than the baseline model."
+                "Optimized model achieved a better "
+                "cross-validation score."
             )
 
         else:
@@ -1080,34 +1548,24 @@ class OptimizationEngine:
             best_pipeline = baseline_pipeline
 
             selection_reason = (
-                "The baseline model achieved an equal or better "
-                "cross-validation score. The baseline model was retained."
+                "Baseline model achieved an equal or better "
+                "cross-validation score."
             )
 
         # -------------------------------------------------
-        # CALCULATE IMPROVEMENT
+        # IMPROVEMENT
         # -------------------------------------------------
 
-        if self.task_type == "regression":
-
-            # CV scores are negative RMSE.
-            # A higher score means a lower RMSE.
-
-            cv_improvement = (
-                optimized_cv_score - baseline_cv_score
-            )
-
-        else:
-
-            cv_improvement = (
-                optimized_cv_score - baseline_cv_score
-            )
+        cv_improvement = (
+            optimized_cv_score - baseline_cv_score
+        )
 
         # -------------------------------------------------
-        # FINAL RESULT
+        # RESULT
         # -------------------------------------------------
 
         result = {
+
             "Model": model_name,
 
             "Optimization Applicable": True,
@@ -1139,37 +1597,39 @@ class OptimizationEngine:
             "Training Rows": len(self.X_train),
 
             "Testing Rows": len(self.X_test)
+
         }
 
-        print("\n========== OPTIMIZATION RESULTS ==========")
-
-        print(
-            f"Algorithm: {model_name}"
+        logger.info(
+            "========== OPTIMIZATION RESULTS =========="
         )
 
-        print(
-            f"Selected Model: {selected_model}"
+        logger.info(
+            "Selected model: %s",
+            selected_model
         )
 
-        print(
-            f"CV Improvement: {cv_improvement:.4f}"
+        logger.info(
+            "Baseline CV: %.4f | Optimized CV: %.4f",
+            baseline_cv_score,
+            optimized_cv_score
         )
 
-        print(
-            "=========================================="
+        logger.info(
+            "CV improvement: %.4f",
+            cv_improvement
+        )
+
+        logger.info(
+            "========== OPTIMIZATION COMPLETED =========="
         )
 
         return result
 
     # =====================================================
-    # BACKWARD COMPATIBILITY WITH DASHBOARD
+    # DASHBOARD BACKWARD COMPATIBILITY
     # =====================================================
 
     def optimize_model(self, model_name):
-
-        """
-        Compatibility method used by dashboard.py.
-        Delegates optimization to the optimize() method.
-        """
 
         return self.optimize(model_name)
